@@ -15,3 +15,6 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+# Arithmetic that overflows stops the process instead of wrapping silently: a wrong balance is
+# worse than a halt. The test suite and the fuzz targets run clean with this on.
+overflow-checks = true

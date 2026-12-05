@@ -6,7 +6,7 @@ use std::time::Duration;
 /// file descriptor and up to the maximum payload in memory.
 pub const MAX_RPC_CONNECTIONS: usize = 512;
 /// Calls accepted in one JSON-RPC batch.
-pub const MAX_BATCH_REQUESTS: usize = 1_000;
+pub const MAX_BATCH_REQUESTS: usize = 100;
 /// Once a batch has run this long or built this much answer, its remaining calls are
 /// answered with an error: one request must not hold a connection without bound.
 pub const MAX_BATCH_TIME: Duration = Duration::from_secs(20);

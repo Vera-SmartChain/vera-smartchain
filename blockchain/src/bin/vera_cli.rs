@@ -670,6 +670,81 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let json_res: serde_json::Value = res.json().await?;
             handle_rpc_tx_response(&json_res, "🏛️ Governance Transaction (Governance Transfer) Broadcast!")?;
         }
+        "penalties" => {
+            // Validator penalty history: who lost how much, in which block, and when.
+            //   vera_cli penalties [--address <hex>] [--from-height <n>] [--limit <n>] [--json]
+            //   vera_cli penalties summary [--json]
+            //   vera_cli penalties checkpoint [--json]
+            let mut mode = "list";
+            let (mut address, mut from_height, mut limit, mut as_json) = (None::<String>, 0u64, 100u64, false);
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "summary" => { mode = "summary"; i += 1; }
+                    "checkpoint" => { mode = "checkpoint"; i += 1; }
+                    "--json" => { as_json = true; i += 1; }
+                    "--address" if i + 1 < args.len() => { address = Some(args[i + 1].clone()); i += 2; }
+                    "--from-height" if i + 1 < args.len() => { from_height = args[i + 1].parse().unwrap_or(0); i += 2; }
+                    "--limit" if i + 1 < args.len() => { limit = args[i + 1].parse().unwrap_or(100); i += 2; }
+                    other => { eprintln!("Unknown option: {}", other); std::process::exit(2); }
+                }
+            }
+            let method = match mode {
+                "summary" => "vera_getPenaltySummary",
+                "checkpoint" => "vera_getPenaltyLogCheckpoint",
+                _ => "vera_getPenalties",
+            };
+            let mut opts = json!({"fromHeight": from_height, "limit": limit});
+            if let Some(a) = &address {
+                opts["address"] = json!(a);
+            }
+            let payload = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": [opts]});
+            let client = reqwest::Client::new();
+            let res = match client.post(&rpc_url).json(&payload).send().await {
+                Ok(r) => r,
+                Err(e) => { eprintln!("Error reaching the node: {}", e); std::process::exit(1); }
+            };
+            let body: serde_json::Value = res.json().await?;
+            if let Some(err) = body.get("error").filter(|e| !e.is_null()) {
+                eprintln!("The node answered: {}", err["message"].as_str().unwrap_or("error"));
+                std::process::exit(1);
+            }
+            let result = &body["result"];
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(result)?);
+            } else if mode == "list" {
+                let wei_to_vera = |s: &str| -> String {
+                    let v: u128 = s.parse().unwrap_or(0);
+                    format!("{}.{:018}", v / 1_000_000_000_000_000_000, v % 1_000_000_000_000_000_000)
+                };
+                let events = result["events"].as_array().cloned().unwrap_or_default();
+                println!("=== VALIDATOR PENALTY HISTORY ({} events) ===", events.len());
+                for e in &events {
+                    println!(
+                        "block {:>7}  {}  {:<17} {}  amount {} VERA  stake {} -> {} VERA",
+                        e["height"],
+                        vera_blockchain::node::format_utc_timestamp(e["timestamp"].as_u64().unwrap_or(0)),
+                        e["kind"].as_str().unwrap_or(""),
+                        e["address"].as_str().unwrap_or(""),
+                        wei_to_vera(e["amountWei"].as_str().unwrap_or("0")),
+                        wei_to_vera(e["stakeBeforeWei"].as_str().unwrap_or("0")),
+                        wei_to_vera(e["stakeAfterWei"].as_str().unwrap_or("0")),
+                    );
+                }
+                if result["more"].as_bool().unwrap_or(false) {
+                    println!("(more events: repeat with --from-height {})", result["nextFromHeight"]);
+                }
+                println!("log hash {} at chain height {}", result["rollingHash"].as_str().unwrap_or(""), result["chainHeight"]);
+                if result["coverageFromHeight"].as_u64().unwrap_or(1) > 1 {
+                    println!("note: this node's log covers blocks from {} onward; earlier history is not in it", result["coverageFromHeight"]);
+                }
+                if let Some(g) = result["gaps"].as_array().filter(|g| !g.is_empty()) {
+                    println!("note: the log may have missed events in these block ranges (the node ran without it): {}", serde_json::Value::Array(g.clone()));
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(result)?);
+            }
+        }
         "validators" => {
             let client = reqwest::Client::new();
             let payload = json!({

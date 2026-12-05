@@ -260,6 +260,8 @@ pub struct FullNode {
     pub security_incidents: Vec<SecurityIncident>,
     pub security_log_path: Option<std::path::PathBuf>,
     pub incident_writer: Option<IncidentWriter>,
+    /// Validator penalty history (see `penalty_log`); `None` if it could not be opened.
+    pub penalty_log: Option<crate::penalty_log::PenaltyLog>,
     pub peer_count: usize,
 }
 
@@ -688,8 +690,15 @@ impl FullNode {
             security_incidents,
             incident_writer: security_log_path.clone().map(IncidentWriter::start),
             security_log_path,
+            penalty_log: None,
             peer_count: 0,
         };
+        // The log lives beside the chain data. It is not needed to run: if it cannot be
+        // opened the node says so and goes on without it.
+        match crate::penalty_log::PenaltyLog::open(data_dir.as_ref().join("penalty_log"), node.height) {
+            Ok(log) => node.penalty_log = Some(log),
+            Err(e) => eprintln!("⚠️ {} (continuing without the penalty history)", e),
+        }
 
         // Rewrite the cleaned log now: until the next incident the file would keep the old text.
         if incidents_cleaned {
@@ -2088,9 +2097,19 @@ impl FullNode {
         block.receipts = receipts;
 
         // Update local validator_set from CSMT resulting from block execution
+        let validators_before = self.validator_set.clone();
         if let Some(bytes) = sim_csmt.get(&crate::account::VALIDATOR_SET_CSMT_KEY) {
             if let Ok(vset) = crate::consensus::ValidatorSet::from_bytes(bytes) {
                 self.validator_set = vset;
+            }
+        }
+        // Penalty history: written before the block is saved, so a restart between the two
+        // cuts the record (see `PenaltyLog::open`). A failure never stops the block.
+        if let Some(log) = self.penalty_log.as_mut() {
+            let events = crate::penalty_log::derive_events(&validators_before, &self.validator_set);
+            if let Err(e) = log.record(block.header.height, block.hash(), block.header.timestamp, &events) {
+                log.write_failures += 1;
+                eprintln!("⚠️ {}", e);
             }
         }
 

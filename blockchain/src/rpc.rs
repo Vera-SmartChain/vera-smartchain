@@ -1114,7 +1114,21 @@ impl RpcHandler {
                     "active_validators": n.validator_set.validators.len(),
                     "total_stake": total_stake,
                     "total_transactions": total_txs,
-                    "validators": validators_info
+                    "validators": validators_info,
+                    // Health of the validator penalty history: a monitor can alert on write_failures > 0.
+                    "penalty_log": match n.penalty_log.as_ref() {
+                        Some(l) => {
+                            let (hash, last) = l.checkpoint();
+                            serde_json::json!({
+                                "enabled": true,
+                                "last_record_height": last,
+                                "rolling_hash": format!("0x{}", hex::encode(hash)),
+                                "write_failures": l.write_failures,
+                                "coverage": l.coverage_json()
+                            })
+                        }
+                        None => serde_json::json!({"enabled": false}),
+                    }
                 }))
             }
 
@@ -1965,6 +1979,75 @@ impl RpcHandler {
                     "state_root": state_root,
                     "cryptographic_standard": "SHA-256 Binary Integrity Self-Reporting"
                 }))
+            }
+
+            // Validator penalty history (see `penalty_log`). Reads only the node's own log files,
+            // in the bounded scan pool; the node lock is held just long enough to read the path.
+            "vera_getPenalties" | "vera_getPenaltySummary" | "vera_getPenaltyLogCheckpoint" => {
+                let (dir, checkpoint, tip, failures) = {
+                    let n = node.read().await;
+                    match n.penalty_log.as_ref() {
+                        Some(l) => (l.dir().to_path_buf(), l.checkpoint(), n.height, (l.write_failures, l.coverage_json())),
+                        None => return RpcResponse {
+                            jsonrpc: "2.0".to_string(),
+                            result: None,
+                            error: Some(RpcError { code: -32601, message: "the penalty history is not enabled on this node".to_string(), data: None }),
+                            id: req.id.clone(),
+                        },
+                    }
+                };
+                let opts = req.params.as_array().and_then(|a| a.get(0)).cloned().unwrap_or(serde_json::Value::Null);
+                match req.method.as_str() {
+                    "vera_getPenaltyLogCheckpoint" => Ok(serde_json::json!({
+                        "rollingHash": format!("0x{}", hex::encode(checkpoint.0)),
+                        "lastRecordHeight": checkpoint.1,
+                        "chainHeight": tip,
+                        "writeFailures": failures.0,
+                        "coverageFromHeight": failures.1["coverageFromHeight"],
+                        "gaps": failures.1["gaps"],
+                        "complete": failures.1["complete"],
+                    })),
+                    "vera_getPenaltySummary" => {
+                        run_scan(1, move || Ok(crate::penalty_log::read_summary(&dir))).await.map_err(|e| e.message).map(|summary| serde_json::json!({
+                            "foldedMonths": summary["months"],
+                            "coverageFromHeight": failures.1["coverageFromHeight"],
+                            "gaps": failures.1["gaps"],
+                            "complete": failures.1["complete"],
+                            "rollingHash": format!("0x{}", hex::encode(checkpoint.0)),
+                            "lastRecordHeight": checkpoint.1,
+                            "chainHeight": tip,
+                        }))
+                    }
+                    _ => {
+                        let address = match opts.get("address").and_then(|v| v.as_str()) {
+                            None => None,
+                            Some(a) => match hex::decode(a.trim_start_matches("0x")) {
+                                Ok(b) if b.len() == 32 => { let mut x = [0u8; 32]; x.copy_from_slice(&b); Some(x) }
+                                _ => return RpcResponse {
+                                    jsonrpc: "2.0".to_string(),
+                                    result: None,
+                                    error: Some(RpcError { code: -32602, message: "address must be 32 bytes of hex".to_string(), data: None }),
+                                    id: req.id.clone(),
+                                },
+                            },
+                        };
+                        let from_height = opts.get("fromHeight").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let limit = opts.get("limit").and_then(|v| v.as_u64()).unwrap_or(crate::penalty_log::MAX_QUERY_EVENTS as u64) as usize;
+                        run_scan(1, move || Ok(crate::penalty_log::query(&dir, address.as_ref(), from_height, limit))).await.map_err(|e| e.message).map(|(events, more)| {
+                            let next = if more { events.last().and_then(|e| e["height"].as_u64()).map(|h| h + 1) } else { None };
+                            serde_json::json!({
+                                "events": events,
+                                "coverageFromHeight": failures.1["coverageFromHeight"],
+                                "gaps": failures.1["gaps"],
+                                "complete": failures.1["complete"],
+                                "more": more,
+                                "nextFromHeight": next,
+                                "rollingHash": format!("0x{}", hex::encode(checkpoint.0)),
+                                "chainHeight": tip,
+                            })
+                        })
+                    }
+                }
             }
 
             "vera_getSecurityIncidents" => {
