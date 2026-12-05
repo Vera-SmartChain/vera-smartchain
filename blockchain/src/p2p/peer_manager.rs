@@ -8,8 +8,36 @@ use super::messages::*;
 
 pub const MAX_TOTAL_PEERS: usize = 64;
 pub const MAX_PEERS_PER_IP: usize = 4;
-/// Slots of MAX_TOTAL_PEERS only seeds and announced validators may take.
+/// Slots of MAX_TOTAL_PEERS only protected peers (see `is_protected`) may take.
 pub const RESERVED_PEER_SLOTS: usize = 16;
+/// A protected peer that finds every slot taken by other protected peers still gets in,
+/// up to this many beyond MAX_TOTAL_PEERS.
+pub const PROTECTED_OVERFLOW: usize = 16;
+/// Inbound connections from one network group (an IPv4 /16, an IPv6 /32) among unprotected
+/// peers: one provider's address range cannot take every slot.
+pub const MAX_PEERS_PER_NETGROUP: usize = 8;
+/// Misbehaviour score at which a peer is disconnected (banned unless protected).
+pub const BAN_SCORE: u32 = 100;
+/// Score points forgiven per minute.
+pub const SCORE_DECAY_PER_MIN: u32 = 10;
+
+/// Group of addresses one operator plausibly controls. Loopback counts per address
+/// (local tests and tooling).
+pub fn netgroup(ip: &IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(v4) if v4.is_loopback() => v4.octets().to_vec(),
+        IpAddr::V4(v4) => v4.octets()[..2].to_vec(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => netgroup(&IpAddr::V4(v4)),
+            None if v6.is_loopback() => v6.octets().to_vec(),
+            None => v6.octets()[..4].to_vec(),
+        },
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
 /// Messages waiting for room in a slow peer's queue (each holds a copy of its message).
 static DELAYED_SENDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(256);
 
@@ -81,6 +109,13 @@ pub struct PeerManager {
     /// Addresses that turned out to be ourselves (e.g. our own IP listed as a seed):
     /// never dialed again.
     pub self_addrs: HashSet<SocketAddr>,
+    /// Keys of the active validator set (kept up to date by the node). Their connections
+    /// are protected wherever they come from.
+    pub validator_keys: HashSet<[u8; 32]>,
+    /// Misbehaviour score by IP: (points, time of the last update), decaying over time.
+    pub scores: HashMap<IpAddr, (u32, u64)>,
+    /// Last time an eviction was logged (rate limit).
+    last_eviction_log: u64,
 }
 
 impl PeerManager {
@@ -98,7 +133,180 @@ impl PeerManager {
             unverified_ips: HashMap::new(),
             listen_port: 0,
             self_addrs: HashSet::new(),
+            validator_keys: HashSet::new(),
+            scores: HashMap::new(),
+            last_eviction_log: 0,
         }
+    }
+
+    /// A fresh announce of a key that is still an active validator (when the node has told
+    /// us the active set; before that, any fresh announce, all of which were checked
+    /// against the set when stored).
+    fn live_announce(&self, node_pubkey: &[u8; 32]) -> Option<&DiscoveredPeer> {
+        let now = now_secs();
+        self.discovered.get(node_pubkey)
+            .filter(|d| now.saturating_sub(d.announce.timestamp) <= PEER_ANNOUNCE_MAX_AGE_SECS)
+            .filter(|_| self.validator_keys.is_empty() || self.validator_keys.contains(node_pubkey))
+    }
+
+    /// A key of the active validator set, or of a validator with a live announce.
+    pub fn is_validator_key(&self, node_pubkey: &[u8; 32]) -> bool {
+        self.validator_keys.contains(node_pubkey) || self.live_announce(node_pubkey).is_some()
+    }
+
+    /// Connections that strangers can never displace: ones we dialed, ones from a
+    /// configured seed or a live announced address, and validators from any address (the
+    /// channel proves the key on the connection itself).
+    pub fn is_protected(&self, addr: &SocketAddr, node_pubkey: &[u8; 32], is_outbound: bool) -> bool {
+        is_outbound || self.is_known(&addr.ip()) || self.is_validator_key(node_pubkey)
+    }
+
+    /// The key announced for exactly this address, if any: a dial there expects it.
+    pub fn announced_key_at(&self, addr: &SocketAddr) -> Option<[u8; 32]> {
+        let mut keys = self.discovered.keys().filter(|k| self.live_announce(k).map_or(false, |d| d.addr == *addr));
+        match (keys.next(), keys.next()) {
+            (Some(k), None) => Some(*k),
+            _ => None,
+        }
+    }
+
+    /// Drops announces that are no longer fresh or whose key left the active set.
+    pub fn prune_discovered(&mut self) {
+        let now = now_secs();
+        let keys = &self.validator_keys;
+        self.discovered.retain(|k, d| now.saturating_sub(d.announce.timestamp) <= PEER_ANNOUNCE_MAX_AGE_SECS
+            && (keys.is_empty() || keys.contains(k)));
+    }
+
+    fn peer_is_protected(&self, h: &PeerHandle) -> bool {
+        self.is_protected(&h.info.addr, &h.info.node_pubkey, h.info.is_outbound)
+    }
+
+    /// Current (decayed) misbehaviour score of an IP.
+    pub fn score(&self, ip: &IpAddr) -> u32 {
+        self.scores.get(ip).map_or(0, |&(points, at)| {
+            points.saturating_sub((now_secs().saturating_sub(at) / 60) as u32 * SCORE_DECAY_PER_MIN)
+        })
+    }
+
+    /// Adds misbehaviour points to a peer's IP. At BAN_SCORE a connected peer is
+    /// disconnected, and banned unless protected (seeds, announced addresses and peers we
+    /// dialed are only disconnected: they reconnect). Points for a connection that never
+    /// identified itself (a bad handshake) are kept for eviction order but never ban: the
+    /// address may be shared (NAT) with a validator connecting from an address it did not
+    /// announce. Returns true when the peer was cut off.
+    pub fn penalize(&mut self, addr: &SocketAddr, _node_pubkey: Option<&[u8; 32]>, points: u32, reason: &str) -> bool {
+        let ip = addr.ip();
+        let score = self.score(&ip).saturating_add(points);
+        if self.scores.len() >= 4096 && !self.scores.contains_key(&ip) {
+            let now = now_secs();
+            self.scores.retain(|_, (p, at)| p.saturating_sub((now.saturating_sub(*at) / 60) as u32 * SCORE_DECAY_PER_MIN) > 0);
+            if self.scores.len() >= 4096 {
+                // Full of live scores: forget the lowest rather than stop scoring.
+                if let Some(low) = self.scores.iter().min_by_key(|(_, (p, _))| *p).map(|(k, _)| *k) {
+                    self.scores.remove(&low);
+                }
+            }
+        }
+        self.scores.insert(ip, (score, now_secs()));
+        if score < BAN_SCORE || !self.peers.contains_key(addr) {
+            return false;
+        }
+        self.scores.remove(&ip);
+        let protected = self.is_known(&ip) || self.peers.get(addr).map_or(false, |h| self.peer_is_protected(h));
+        if protected {
+            println!("⚠️ [P2P DEFENSE] Disconnecting {} (misbehaviour score {}): {}", addr, score, reason);
+            self.remove_peer(addr);
+        } else {
+            self.ban_peer(addr, reason);
+        }
+        true
+    }
+
+    /// Decides, once a connection is identified (handshake verified), whether it may join,
+    /// making room if needed: a protected peer displaces the least valuable unprotected
+    /// inbound peer; a stranger gets a free slot outside the reserved ones, or displaces a
+    /// misbehaving stranger.
+    pub fn admit_identified(&mut self, addr: &SocketAddr, node_pubkey: &[u8; 32], is_outbound: bool) -> Result<(), String> {
+        self.peers.retain(|_, handle| !*handle.cancel_tx.borrow());
+        if self.peers.contains_key(addr) {
+            return Ok(()); // the new connection takes the old one's place (add_peer)
+        }
+        // One session per key, chosen by what both ends see alike: a new dial by the same
+        // side replaces the old connection; of two crossed dials, the one started by the
+        // lower key stays. Called only once the new connection is confirmed.
+        if let Some(old) = self.peers.values().find(|p| p.info.node_pubkey == *node_pubkey) {
+            if old.info.is_outbound != is_outbound {
+                let own = self.signing_key.verifying_key().to_bytes();
+                let initiator = |outbound: bool| if outbound { own } else { *node_pubkey };
+                if initiator(is_outbound) > initiator(old.info.is_outbound) {
+                    return Err("crossed dials: keeping the connection started by the lower key".to_string());
+                }
+            }
+            return Ok(());
+        }
+        let total = self.peers.len();
+        if self.is_protected(addr, node_pubkey, is_outbound) {
+            if total < MAX_TOTAL_PEERS {
+                return Ok(());
+            }
+            if let Some(victim) = self.eviction_candidate(None) {
+                self.evict(victim, "room for a validator, seed or dialed peer");
+                return Ok(());
+            }
+            if total < MAX_TOTAL_PEERS + PROTECTED_OVERFLOW {
+                return Ok(());
+            }
+            return Err(format!("Peer limit reached ({} protected peers)", total));
+        }
+        // One network group cannot take every slot open to unknown peers. Checked only
+        // here: a validator may connect from a group strangers crowd.
+        let group = netgroup(&addr.ip());
+        let same = self.peers.values()
+            .filter(|h| !self.peer_is_protected(h) && netgroup(&h.info.addr.ip()) == group)
+            .count();
+        if same >= MAX_PEERS_PER_NETGROUP {
+            return Err(format!("Peer limit for the network group of {} reached ({})", addr.ip(), MAX_PEERS_PER_NETGROUP));
+        }
+        let strangers = self.peers.values().filter(|h| !self.peer_is_protected(h)).count();
+        if total < MAX_TOTAL_PEERS && strangers < MAX_TOTAL_PEERS - RESERVED_PEER_SLOTS {
+            return Ok(());
+        }
+        if let Some(victim) = self.eviction_candidate(Some(addr)) {
+            self.evict(victim, "room for a better-behaved peer");
+            return Ok(());
+        }
+        Err(format!("Peer limit for unknown addresses reached ({})", MAX_TOTAL_PEERS - RESERVED_PEER_SLOTS))
+    }
+
+    /// The unprotected inbound peer to drop first: highest misbehaviour score, then the
+    /// most crowded network group, then the most recent. For a stranger (`newcomer`) only a
+    /// peer with a score, or one from a group much more crowded than the newcomer's, qualifies.
+    fn eviction_candidate(&self, newcomer: Option<&SocketAddr>) -> Option<SocketAddr> {
+        let mut groups: HashMap<Vec<u8>, usize> = HashMap::new();
+        for a in self.peers.keys() {
+            *groups.entry(netgroup(&a.ip())).or_default() += 1;
+        }
+        let best = self.peers.values()
+            .filter(|h| !self.peer_is_protected(h))
+            .map(|h| (self.score(&h.info.addr.ip()), groups[&netgroup(&h.info.addr.ip())], h.info.connected_at, h.info.addr))
+            .max_by_key(|&(score, group, connected_at, _)| (score, group, connected_at))?;
+        if let Some(n) = newcomer {
+            let own_group = groups.get(&netgroup(&n.ip())).copied().unwrap_or(0);
+            if best.0 == 0 && best.1 <= own_group + 1 {
+                return None;
+            }
+        }
+        Some(best.3)
+    }
+
+    fn evict(&mut self, addr: SocketAddr, why: &str) {
+        let now = now_secs();
+        if now >= self.last_eviction_log + 60 {
+            self.last_eviction_log = now;
+            println!("♻️ [P2P Wire] Disconnecting inbound peer {} to make {} (logged at most once a minute)", addr, why);
+        }
+        self.remove_peer(&addr);
     }
 
     pub fn set_features(&mut self, addr: &SocketAddr, features: u32) {
@@ -161,7 +369,9 @@ impl PeerManager {
     pub fn discovery_dial_targets(&self, my_pubkey: &[u8; 32]) -> Vec<SocketAddr> {
         self.fresh_discovered()
             .filter(|d| &d.announce.node_pubkey != my_pubkey)
-            .filter(|d| !self.is_connected_to(&d.announce.node_pubkey))
+            // A key already connected is not dialed.
+            .filter(|d| !self.peers.values().any(|p| p.info.node_pubkey == d.announce.node_pubkey
+                && !*p.cancel_tx.borrow()))
             .filter(|d| my_pubkey < &d.announce.node_pubkey
                 || d.first_seen.elapsed().as_secs() >= DISCOVERY_DIAL_GRACE_SECS)
             .map(|d| d.addr)
@@ -183,7 +393,8 @@ impl PeerManager {
 
     /// A configured seed or the announced address of a validator.
     pub fn is_known(&self, ip: &IpAddr) -> bool {
-        self.seed_nodes.iter().any(|a| a.ip() == *ip) || self.discovered.values().any(|d| d.addr.ip() == *ip)
+        self.seed_nodes.iter().any(|a| a.ip() == *ip)
+            || self.discovered.keys().any(|k| self.live_announce(k).map_or(false, |d| d.addr.ip() == *ip))
     }
 
     /// Checks if an IP is allowed to connect (not banned and below IP connection limit)
@@ -208,21 +419,17 @@ impl PeerManager {
         // 3. Purge dead/cancelled peers before evaluating limits
         self.peers.retain(|_, handle| !*handle.cancel_tx.borrow());
 
-        // 4. Check global peer limit
-        if self.peers.len() >= MAX_TOTAL_PEERS {
+        // 4. Hard bound. Who may take a slot is decided once the peer is identified
+        // (`admit_identified`): a validator can connect from an address nobody announced,
+        // so refusing unknown addresses here would keep it out. Unidentified connections
+        // are bounded by the pending-handshake limits.
+        if self.peers.len() >= MAX_TOTAL_PEERS + PROTECTED_OVERFLOW {
             return Err(format!(
                 "Global peer limit reached ({})",
-                MAX_TOTAL_PEERS
+                MAX_TOTAL_PEERS + PROTECTED_OVERFLOW
             ));
         }
 
-        // Strangers leave room for the seeds and validators.
-        if !self.is_known(&addr.ip()) {
-            let strangers = self.peers.keys().filter(|a| !self.is_known(&a.ip())).count();
-            if strangers >= MAX_TOTAL_PEERS - RESERVED_PEER_SLOTS {
-                return Err(format!("Peer limit for unknown addresses reached ({})", MAX_TOTAL_PEERS - RESERVED_PEER_SLOTS));
-            }
-        }
 
         // 5. Check peer limit per IP
         let ip_count = self.peers.keys().filter(|a| a.ip() == addr.ip()).count();
@@ -348,14 +555,18 @@ impl PeerManager {
 
     /// Broadcasts a message to all connected peers (optionally excluding sender) without locking during transmission
     /// Sends one consensus message to one peer (priority queue; dropped if it is full).
-    pub fn send_priority(&self, addr: &SocketAddr, message: P2PPayload) {
+    /// Returns whether the message was queued for the peer.
+    pub fn send_priority(&self, addr: &SocketAddr, message: P2PPayload) -> bool {
         if let Some(h) = self.peers.get(addr) {
             let ch = h.prio_tx.as_ref().unwrap_or(&h.tx);
             let kind = message.type_name();
             if ch.try_send(message).is_err() {
                 note_dropped_message(kind, addr);
+                return false;
             }
+            return true;
         }
+        false
     }
 
     /// Sets the priority (consensus) queue of a connected peer.

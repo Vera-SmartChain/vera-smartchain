@@ -390,7 +390,24 @@ pub const MAX_BLOCK_TX_BYTES: usize = 2_621_440; // 2.5 MiB (cheap pre-filter)
 pub const MAX_BLOCK_WIRE_BYTES: usize = 3_407_872; // 3.25 MiB (complete BlockProposal frame envelope limit)
 pub const MAX_TX_LOGS_BYTES: usize = 256 * 1024; // 256 KiB maximum logs per transaction
 
+/// How far past the end of its run of consecutive pending nonces a sender's transaction
+/// may be (a future nonce waiting for the missing ones).
 pub const MAX_PENDING_NONCE_GAP: u64 = 16;
+/// Per-sender share of this node's mempool (local admission policy, not a block rule): a
+/// sender may queue a batch of consecutive transactions, but not take a large part of the
+/// mempool, nor make every admission of its next nonce re-execute a long pending chain.
+pub const MAX_PENDING_PER_SENDER: usize = 64;
+/// Sum of the gas limits of one sender's pending transactions.
+pub const MAX_PENDING_GAS_PER_SENDER: u64 = 2 * MAX_ADMISSION_GAS;
+/// Size of one sender's pending transactions (see `pending_size_estimate`).
+pub const MAX_PENDING_BYTES_PER_SENDER: usize = 4 * 1024 * 1024;
+
+/// Upper estimate of a transaction's serialized size from its variable-length fields (JSON
+/// writes each byte of an array as up to 4 characters), computed without serializing it:
+/// the per-sender check runs under the node lock on every admission attempt.
+pub fn pending_size_estimate(tx: &Transaction) -> usize {
+    1024 + 4 * (tx.program.len() + tx.raw_evm.as_ref().map_or(0, Vec::len))
+}
 /// Longest interval between full mempool prunes while blocks keep coming.
 pub const FULL_PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 pub const MAX_FUTURE_BLOCK_TIME_SECS: u64 = 15;
@@ -543,6 +560,15 @@ impl FullNode {
                 }
                 let h = storage.get_latest_block_height()?.unwrap_or(0);
                 let latest_block = storage.load_block(h)?.ok_or("Latest block not found")?;
+                // A damaged data directory must stop here: a node running on a state that
+                // does not follow from its chain cannot validate or sync any further.
+                if state.root() != latest_block.header.state_root {
+                    return Err(format!(
+                        "Damaged data directory: the stored state (root 0x{}) does not match block #{} (state root 0x{}). Restore the data directory from a backup, or start with an empty one to sync the chain again",
+                        hex::encode(state.root()), h, hex::encode(latest_block.header.state_root)
+                    ));
+                }
+                storage.truncate_torn_state_log()?;
                 (state, h, latest_block.hash(), latest_block.header.timestamp)
             }
             None => {
@@ -919,25 +945,62 @@ impl FullNode {
             return Err(format!("Obsolete nonce: {} < {}", tx.nonce, sender_acc.nonce));
         }
 
+        // 4.0 The sender's share of the mempool, and the end of its run of consecutive
+        // pending nonces (the gap below counts from there, as the prunes do).
+        let mut pending_nonces: Vec<u64> = Vec::new();
+        let (mut pending_gas, mut pending_bytes) = (0u64, 0usize);
+        for t in self.mempool.iter().filter(|t| t.sender == tx.sender) {
+            pending_nonces.push(t.nonce);
+            pending_gas = pending_gas.saturating_add(t.gas_limit);
+            pending_bytes = pending_bytes.saturating_add(pending_size_estimate(t));
+        }
+        if pending_nonces.len() >= MAX_PENDING_PER_SENDER {
+            return Err(format!(
+                "Too many pending transactions from this sender: {} (max {}); wait for some to be included",
+                pending_nonces.len(), MAX_PENDING_PER_SENDER
+            ));
+        }
+        if pending_gas.saturating_add(tx.gas_limit) > MAX_PENDING_GAS_PER_SENDER {
+            return Err(format!(
+                "Gas of this sender's pending transactions would exceed {} (pending {}, this one {}); wait for some to be included",
+                MAX_PENDING_GAS_PER_SENDER, pending_gas, tx.gas_limit
+            ));
+        }
+        if pending_bytes.saturating_add(pending_size_estimate(&tx)) > MAX_PENDING_BYTES_PER_SENDER {
+            return Err(format!(
+                "Size of this sender's pending transactions would exceed {} bytes; wait for some to be included",
+                MAX_PENDING_BYTES_PER_SENDER
+            ));
+        }
+        pending_nonces.sort_unstable();
+        let mut run_end = sender_acc.nonce;
+        for n in pending_nonces {
+            if n == run_end {
+                run_end += 1;
+            } else if n > run_end {
+                break;
+            }
+        }
+
         // 4.1 Protection against Mempool Poisoning via excessive nonce gap
-        if tx.nonce > sender_acc.nonce.saturating_add(MAX_PENDING_NONCE_GAP) {
+        if tx.nonce > run_end.saturating_add(MAX_PENDING_NONCE_GAP) {
             let inc_id = format!("INC-{}", now_ts % 100000);
             self.record_security_incident(SecurityIncident {
                 id: inc_id,
                 timestamp: now_ts,
                 date_time: format_utc_timestamp(now_ts),
                 threat_type: "MEMPOOL_POISONING_NONCE_GAP".to_string(),
-                vector: format!("Excessive nonce gap (Gap: {} > Max: {})", tx.nonce - sender_acc.nonce, MAX_PENDING_NONCE_GAP),
+                vector: format!("Excessive nonce gap (Gap: {} > Max: {})", tx.nonce - run_end, MAX_PENDING_NONCE_GAP),
                 target: format!("Mempool Memory Allocator (Sender: 0x{})", hex::encode(tx.sender)),
-                expected_hash: format!("Max Nonce: {}", sender_acc.nonce + MAX_PENDING_NONCE_GAP),
+                expected_hash: format!("Max Nonce: {}", run_end.saturating_add(MAX_PENDING_NONCE_GAP)),
                 detected_hash: format!("Tx Nonce: {}", tx.nonce),
                 action_taken: "TX_REJECTED_FLOOD_PREVENTION".to_string(),
                 status: "BLOCKED_AND_AUDITED".to_string(),
                 mitigation_notes: "Mempool poisoning attempt with out-of-order transactions blocked.".to_string(),
             });
             return Err(format!(
-                "Excessive nonce gap: {} > {} + {}",
-                tx.nonce, sender_acc.nonce, MAX_PENDING_NONCE_GAP
+                "Excessive nonce gap: {} > {} + {} (next nonce after the pending ones + allowed gap)",
+                tx.nonce, run_end, MAX_PENDING_NONCE_GAP
             ));
         }
 
@@ -1652,6 +1715,41 @@ impl FullNode {
         Ok(())
     }
 
+    /// Adds to the latest block's commit certificate a precommit that arrived after the
+    /// certificate was formed (the decision needs only a quorum, so the slower validators'
+    /// precommits usually come later). The next block built here then credits them in its
+    /// last_commit instead of counting a missed block. Local policy only: every released
+    /// version accepts a last_commit that is any set of valid precommits for the previous
+    /// block reaching the quorum, so a larger set is valid everywhere.
+    /// Only a valid precommit, for this block and the certificate's round, by a validator
+    /// of the set the next block is checked against, is added: one invalid signature from
+    /// an active validator would make the next block invalid. Returns true when added.
+    pub fn add_late_precommit(&mut self, vote: &Vote) -> bool {
+        if vote.vote_type != VoteType::PreCommit
+            || self.height == 0
+            || vote.chain_id != self.chain_id
+            || vote.height != self.height
+            || vote.round != self.last_commit_round
+            || vote.block_hash != self.latest_block_hash
+            || self.last_committed_signatures.iter().any(|c| c.validator_pubkey == vote.validator_pubkey)
+            || !self.validator_set.active_validators().iter().any(|v| v.public_key == vote.validator_pubkey)
+            || vote.verify().is_err()
+        {
+            return false;
+        }
+        self.last_committed_signatures.push(ValidatorCommit::new(vote.validator_pubkey, vote.signature));
+        Block::canonicalize_commits(&mut self.last_committed_signatures);
+        true
+    }
+
+    /// Active validators whose precommit is not in the latest block's certificate.
+    pub fn missing_from_last_commit(&self) -> Vec<[u8; 32]> {
+        self.validator_set.active_validators().iter()
+            .map(|v| v.public_key)
+            .filter(|pk| !self.last_committed_signatures.iter().any(|c| c.validator_pubkey == *pk))
+            .collect()
+    }
+
     /// Every check of `validate_tm_proposal` except the re-execution (cheap; done under
     /// the node lock). Returns the state to execute the proposal on.
     /// Checks that the parts of a proposed block that the proposer's signature does not
@@ -1704,10 +1802,9 @@ impl FullNode {
         if block.header.timestamp > now_secs.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS) {
             return Err(format!("proposal timestamp {} is in the future", block.header.timestamp));
         }
-        if let Ok(Some(prev)) = self.storage.load_block(self.height) {
-            if block.header.timestamp < prev.header.timestamp {
-                return Err("proposal timestamp is older than the previous block".to_string());
-            }
+        // In memory (a failed disk read used to skip this check).
+        if block.header.timestamp < self.latest_timestamp {
+            return Err("proposal timestamp is older than the previous block".to_string());
         }
         let max_round = proposal_round.min(MAX_TENDERMINT_COMMIT_ROUND);
         let proposer_ok = (0..=max_round).any(|r| {
@@ -1729,6 +1826,18 @@ impl FullNode {
     }
 
     /// Saves the mempool if it changed since the last save.
+    /// The pending txs to save, if they changed since the last save (the flag is cleared:
+    /// the caller sets `mempool_dirty` again if writing fails). The copy is taken under the
+    /// node lock; serializing and writing it, which took most of a second with a full
+    /// mempool, happen after the lock is released.
+    pub fn take_mempool_to_save(&mut self) -> Option<(PersistentStorage, Vec<Transaction>)> {
+        if !self.mempool_dirty {
+            return None;
+        }
+        self.mempool_dirty = false;
+        Some((self.storage.clone(), self.mempool.clone()))
+    }
+
     pub fn flush_mempool_if_dirty(&mut self) {
         if self.mempool_dirty {
             if self.storage.save_mempool(&self.mempool).is_ok() {
@@ -1894,10 +2003,12 @@ impl FullNode {
             ));
         }
         stages.mark("checks");
-        let prev_loaded = self.storage.load_block(self.height);
+        // The latest block's timestamp is kept in memory: reading the block from disk cost a
+        // read per block, and a failed read skipped this check.
+        let prev_ts = self.latest_timestamp;
         stages.mark("load_prev");
-        if let Ok(Some(prev_block)) = prev_loaded {
-            if block.header.timestamp < prev_block.header.timestamp {
+        {
+            if block.header.timestamp < prev_ts {
                 let now_ts = now_secs;
                 if new_clock_incident {
                     self.record_security_incident(SecurityIncident {
@@ -1905,9 +2016,9 @@ impl FullNode {
                         timestamp: now_ts,
                         date_time: format_utc_timestamp(now_ts),
                         threat_type: "TIME_INVERSION_ATTACK".to_string(),
-                        vector: format!("Timestamp earlier than the previous block: {} < {}", block.header.timestamp, prev_block.header.timestamp),
+                        vector: format!("Timestamp earlier than the previous block: {} < {}", block.header.timestamp, prev_ts),
                         target: "Consensus Engine Monotonic Clock".to_string(),
-                        expected_hash: format!(">= {}", prev_block.header.timestamp),
+                        expected_hash: format!(">= {}", prev_ts),
                         detected_hash: format!("{}", block.header.timestamp),
                         action_taken: "BLOCK_PROPOSAL_DISCARDED".to_string(),
                         status: "BLOCKED_AND_AUDITED".to_string(),
@@ -1917,7 +2028,7 @@ impl FullNode {
                 }
                 return Err(format!(
                     "Block Rejection: Timestamp earlier than the previous block ({} < {})",
-                    block.header.timestamp, prev_block.header.timestamp
+                    block.header.timestamp, prev_ts
                 ));
             }
         }
@@ -1989,6 +2100,10 @@ impl FullNode {
         let state_delta = sim_csmt.delta_entries();
         self.storage.append_state_delta(block.header.height, &state_delta)?;
         stages.mark("state_delta");
+        // Saved before anything in memory moves: a block that cannot be written (full
+        // disk) leaves the node where it was, to apply it again later.
+        self.storage.save_block(&block)?;
+        stages.mark("save_block");
         self.csmt = sim_csmt;
         // The previous state (the only other holder of the shared base) is gone now.
         self.csmt.compact();
@@ -1998,12 +2113,13 @@ impl FullNode {
         self.height = block.header.height;
         self.latest_block_hash = block.hash();
         self.latest_timestamp = block.header.timestamp;
-        self.storage.save_block(&block)?;
-        stages.mark("save_block");
         // Full snapshot only every STATE_SNAPSHOT_EVERY blocks (or if the log grew large):
         // rewriting the whole state on every block cost 0.4 s per block at 100k accounts.
         if block.header.height % STATE_SNAPSHOT_EVERY == 0 || self.storage.delta_log_bytes() > MAX_DELTA_LOG_BYTES {
-            self.storage.save_state(&self.csmt)?;
+            // The block is applied and saved; a failed snapshot only keeps the log longer.
+            if let Err(e) = self.storage.save_state(&self.csmt) {
+                eprintln!("⚠️ State snapshot at #{} failed: {}", block.header.height, e);
+            }
         }
         let _ = self.storage.save_validators(&self.validator_set);
         stages.mark("snapshot+validators");

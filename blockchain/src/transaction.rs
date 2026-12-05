@@ -10,6 +10,10 @@ pub fn signed_evm_chain_id(label: &str) -> u64 {
     label.parse().unwrap_or(83721)
 }
 
+/// Number of `Transaction::to_bytes` calls (observability: serializing is the costly part
+/// of several mempool paths; tests check that hot paths do not do it per pending tx).
+pub static SERIALIZATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {
     pub chain_id: String,
@@ -189,6 +193,7 @@ impl Transaction {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
+        SERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         serde_json::to_vec(self).expect("Failed to serialize Transaction")
     }
 

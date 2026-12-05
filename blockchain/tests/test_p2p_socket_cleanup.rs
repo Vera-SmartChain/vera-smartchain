@@ -3,13 +3,10 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 use rand::rngs::OsRng;
 use ed25519_dalek::SigningKey;
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use vera_blockchain::p2p::{
-    HandshakeMsg, P2PEvent, P2PPayload, P2PService,
-    recv_p2p_message, send_p2p_message,
-};
+mod common;
+use vera_blockchain::p2p::{P2PEvent, P2PPayload, P2PService};
 
 #[tokio::test]
 async fn test_peer_drop_cleans_up_within_15s() {
@@ -30,18 +27,8 @@ async fn test_peer_drop_cleans_up_within_15s() {
 
     // 1. Client connects and performs Handshake
     let client_key = SigningKey::generate(&mut csprng);
-    let mut client_socket = TcpStream::connect(server_addr).await.expect("Client connect failed");
-
-    let client_hs = HandshakeMsg::new("vera-testnet-1", 50, &client_key);
-    send_p2p_message(&mut client_socket, &P2PPayload::Handshake(client_hs)).await.expect("Send handshake failed");
-
-    let ack = recv_p2p_message(&mut client_socket).await.expect("Recv ack failed");
-    match ack {
-        P2PPayload::HandshakeAck(ack_msg) => {
-            assert_eq!(ack_msg.height, 100);
-        }
-        other => panic!("Expected HandshakeAck, got {:?}", other),
-    }
+    let client = common::connect(server_addr, &client_key, 50).await;
+    assert_eq!(client.status.height, 100);
 
     // Wait until peer is registered
     let start_wait = Instant::now();
@@ -64,7 +51,7 @@ async fn test_peer_drop_cleans_up_within_15s() {
 
     // 2. Drop the client socket abruptly
     let drop_time = Instant::now();
-    drop(client_socket);
+    drop(client);
 
     // 3. Monitor server cleanup: MUST be <= 15 seconds
     let mut cleaned_up = false;
@@ -95,8 +82,6 @@ async fn test_peer_drop_cleans_up_within_15s() {
 
 #[tokio::test]
 async fn test_stalled_peer_server_initiates_close_within_15s() {
-    use tokio::io::AsyncReadExt;
-
     let mut csprng = OsRng;
     let server_key = SigningKey::generate(&mut csprng);
     let (event_tx, mut event_rx) = mpsc::channel(64);
@@ -114,19 +99,9 @@ async fn test_stalled_peer_server_initiates_close_within_15s() {
 
     // 1. Client connects and performs Handshake
     let client_key = SigningKey::generate(&mut csprng);
-    let client_socket = TcpStream::connect(server_addr).await.expect("Client connect failed");
-    let (mut client_reader, mut client_writer) = client_socket.into_split();
-
-    let client_hs = HandshakeMsg::new("vera-testnet-1", 50, &client_key);
-    send_p2p_message(&mut client_writer, &P2PPayload::Handshake(client_hs)).await.expect("Send handshake failed");
-
-    let ack = recv_p2p_message(&mut client_reader).await.expect("Recv ack failed");
-    match ack {
-        P2PPayload::HandshakeAck(ack_msg) => {
-            assert_eq!(ack_msg.height, 100);
-        }
-        other => panic!("Expected HandshakeAck, got {:?}", other),
-    }
+    let client = common::connect(server_addr, &client_key, 50).await;
+    assert_eq!(client.status.height, 100);
+    let (mut client_reader, client_writer) = (client.reader, client.writer);
 
     // Wait until peer is registered on server
     loop {
@@ -148,28 +123,19 @@ async fn test_stalled_peer_server_initiates_close_within_15s() {
     // causing the server to terminate all tasks, call writer.shutdown(), and close the socket.
     // The client MUST receive EOF (Ok(0) from read) within <= 15s.
     let stall_start = Instant::now();
-    let mut buf = [0u8; 1024];
+
     let mut eof_received = false;
 
     while stall_start.elapsed() <= Duration::from_secs(15) {
-        match tokio::time::timeout(Duration::from_millis(500), client_reader.read(&mut buf)).await {
-            Ok(Ok(0)) => {
-                // Server closed the TCP socket!
-                eof_received = true;
-                break;
-            }
-            Ok(Ok(_bytes_read)) => {
-                // Bytes received from server (e.g. keepalive Ping).
-                // Client intentionally stays silent: no Pong, no writes.
-            }
+        match tokio::time::timeout(Duration::from_secs(15), client_reader.recv()).await {
+            // keepalive Ping and the like: the client stays silent
+            Ok(Ok(_)) => {}
             Ok(Err(_)) => {
-                // Connection reset / aborted by server shutdown
+                // the server closed or reset the socket
                 eof_received = true;
                 break;
             }
-            Err(_) => {
-                // 500ms slice timeout, continue waiting until overall 15s limit
-            }
+            Err(_) => break,
         }
     }
 
@@ -214,10 +180,7 @@ async fn test_peer_reconnect_deduplicates_to_single_connection() {
     let client_key = SigningKey::generate(&mut csprng);
 
     // 1. First connection
-    let mut socket1 = TcpStream::connect(server_addr).await.expect("Connect 1 failed");
-    let hs1 = HandshakeMsg::new("vera-testnet-1", 10, &client_key);
-    send_p2p_message(&mut socket1, &P2PPayload::Handshake(hs1)).await.expect("Send hs1 failed");
-    let _ = recv_p2p_message(&mut socket1).await.expect("Recv ack1 failed");
+    let mut first = common::connect(server_addr, &client_key, 10).await;
 
     // Wait until peer 1 registered
     loop {
@@ -234,10 +197,7 @@ async fn test_peer_reconnect_deduplicates_to_single_connection() {
     };
 
     // 2. Second connection from SAME client identity (simulating reconnect)
-    let mut socket2 = TcpStream::connect(server_addr).await.expect("Connect 2 failed");
-    let hs2 = HandshakeMsg::new("vera-testnet-1", 15, &client_key);
-    send_p2p_message(&mut socket2, &P2PPayload::Handshake(hs2)).await.expect("Send hs2 failed");
-    let _ = recv_p2p_message(&mut socket2).await.expect("Recv ack2 failed");
+    let second = common::connect(server_addr, &client_key, 15).await;
 
     // Wait for deduplication to settle
     let start_dedup = Instant::now();
@@ -268,7 +228,7 @@ async fn test_peer_reconnect_deduplicates_to_single_connection() {
     // handshake — skip discovery messages, the socket must still end up closed.)
     let closed = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            match recv_p2p_message(&mut socket1).await {
+            match first.reader.recv().await {
                 Ok(P2PPayload::AddrHint { .. }) | Ok(P2PPayload::PeerAnnounce(_)) => continue,
                 Ok(_) => return false,
                 Err(_) => return true,
@@ -278,7 +238,7 @@ async fn test_peer_reconnect_deduplicates_to_single_connection() {
     assert!(closed.is_err() || closed.unwrap(), "Old socket must be closed/terminated by server");
 
     // 3. Clean up socket2
-    drop(socket2);
+    drop(second);
     let drop_time = Instant::now();
     loop {
         {

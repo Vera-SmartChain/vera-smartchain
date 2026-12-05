@@ -6,8 +6,6 @@ use crate::consensus::Vote;
 use crate::transaction::Transaction;
 
 /// P2P Wire Protocol Message Types (1 byte in binary header)
-pub const MSG_TYPE_HANDSHAKE: u8      = 0x01;
-pub const MSG_TYPE_HANDSHAKE_ACK: u8  = 0x02;
 pub const MSG_TYPE_PING: u8           = 0x03;
 pub const MSG_TYPE_PONG: u8           = 0x04;
 pub const MSG_TYPE_NEW_TX: u8         = 0x05;
@@ -29,6 +27,8 @@ pub const MSG_TYPE_TM_PROPOSAL_TXS: u8     = 0x13;
 /// Capability bit advertised in the handshake: the peer understands `AddrHint` and
 /// `PeerAnnounce`. Nodes older than v0.2.5 drop the connection on any unknown payload,
 /// so these messages are only ever sent to peers that advertise this bit.
+/// Everything this version understands.
+pub const OWN_FEATURES: u32 = FEATURE_PEER_DISCOVERY | FEATURE_TENDERMINT | FEATURE_COMPACT_BLOCKS;
 pub const FEATURE_PEER_DISCOVERY: u32 = 1;
 /// Capability bit: the peer runs the Tendermint engine (`TmProposal` / `TmVote`).
 pub const FEATURE_TENDERMINT: u32 = 2;
@@ -41,95 +41,6 @@ pub const COMPACT_PROPOSAL_MIN_TXS: usize = 256;
 
 /// How old a validator address announcement may be before it is ignored.
 pub const PEER_ANNOUNCE_MAX_AGE_SECS: u64 = 3600;
-
-/// Initial Cryptographic Handshake (mutual peer authentication exchange)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HandshakeMsg {
-    pub chain_id: String,
-    pub node_pubkey: [u8; 32],
-    pub height: u64,
-    pub timestamp: u64,
-    pub nonce: u64,
-    #[serde(with = "crate::account::serde_sig")]
-    pub signature: [u8; 64],
-    /// Capability bits (FEATURE_*). Not covered by the signature: a forged value can
-    /// only make us send discovery messages to a peer that then drops the connection.
-    /// Absent (0) on nodes older than v0.2.5; old nodes ignore the unknown field.
-    #[serde(default)]
-    pub features: u32,
-}
-
-impl HandshakeMsg {
-    pub fn new(chain_id: &str, height: u64, signing_key: &SigningKey) -> Self {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let nonce = rand::random::<u64>();
-
-        let node_pubkey = signing_key.verifying_key().to_bytes();
-        let digest = Self::signing_digest(chain_id, &node_pubkey, height, timestamp, nonce);
-        let sig = signing_key.sign(&digest);
-
-        Self {
-            chain_id: chain_id.to_string(),
-            node_pubkey,
-            height,
-            timestamp,
-            nonce,
-            signature: sig.to_bytes(),
-            features: FEATURE_PEER_DISCOVERY | FEATURE_TENDERMINT | FEATURE_COMPACT_BLOCKS,
-        }
-    }
-
-    pub fn signing_digest(chain_id: &str, pubkey: &[u8; 32], height: u64, timestamp: u64, nonce: u64) -> [u8; 32] {
-        let mut hasher = Keccak::v256();
-        hasher.update(b"VERA_P2P_HANDSHAKE_V1");
-        hasher.update(chain_id.as_bytes());
-        hasher.update(pubkey);
-        hasher.update(&height.to_be_bytes());
-        hasher.update(&timestamp.to_be_bytes());
-        hasher.update(&nonce.to_be_bytes());
-        let mut out = [0u8; 32];
-        hasher.finalize(&mut out);
-        out
-    }
-
-    pub fn verify(&self, expected_chain_id: &str, max_time_skew_secs: u64) -> Result<(), String> {
-        if self.chain_id != expected_chain_id {
-            return Err(format!(
-                "Network incompatibility: peer belongs to chain '{}', expected '{}'",
-                self.chain_id, expected_chain_id
-            ));
-        }
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let diff = if self.timestamp > now {
-            self.timestamp - now
-        } else {
-            now - self.timestamp
-        };
-
-        if diff > max_time_skew_secs {
-            return Err(format!(
-                "Excessive clock skew in handshake: {}s (max allowed: {}s)",
-                diff, max_time_skew_secs
-            ));
-        }
-
-        let vk = VerifyingKey::from_bytes(&self.node_pubkey)
-            .map_err(|e| format!("Invalid peer public key: {}", e))?;
-        let sig = Signature::from_bytes(&self.signature);
-        let digest = Self::signing_digest(&self.chain_id, &self.node_pubkey, self.height, self.timestamp, self.nonce);
-
-        vk.verify(&digest, &sig)
-            .map_err(|e| format!("Invalid handshake signature: {}", e))
-    }
-}
 
 /// Signed "validator X listens at ip:port" record (peer discovery).
 /// Receivers accept it only when `node_pubkey` belongs to an ACTIVE validator of the
@@ -518,8 +429,6 @@ impl Drop for SyncPlace {
 /// General P2P Protocol Message
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum P2PPayload {
-    Handshake(HandshakeMsg),
-    HandshakeAck(HandshakeMsg),
     Ping { nonce: u64 },
     Pong { nonce: u64, height: u64 },
     NewTransaction(Transaction),
@@ -609,8 +518,6 @@ impl P2PPayload {
 impl P2PPayload {
     pub fn msg_type(&self) -> u8 {
         match self {
-            P2PPayload::Handshake(_) => MSG_TYPE_HANDSHAKE,
-            P2PPayload::HandshakeAck(_) => MSG_TYPE_HANDSHAKE_ACK,
             P2PPayload::Ping { .. } => MSG_TYPE_PING,
             P2PPayload::Pong { .. } => MSG_TYPE_PONG,
             P2PPayload::NewTransaction(_) => MSG_TYPE_NEW_TX,
@@ -633,8 +540,6 @@ impl P2PPayload {
 
     pub fn type_name(&self) -> &'static str {
         match self {
-            P2PPayload::Handshake(_) => "Handshake",
-            P2PPayload::HandshakeAck(_) => "HandshakeAck",
             P2PPayload::Ping { .. } => "Ping",
             P2PPayload::Pong { .. } => "Pong",
             P2PPayload::NewTransaction(_) => "NewTransaction",

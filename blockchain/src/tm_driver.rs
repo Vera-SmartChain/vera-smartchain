@@ -39,6 +39,13 @@ const MAX_ROUND_AHEAD: u64 = 1_000;
 const MAX_GOSSIP_MESSAGES: usize = 4_000;
 /// Re-gossip interval (the paper's liveness proof assumes reliable gossip).
 const GOSSIP_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// A decision needs only a quorum of precommits; the others arrive a little later. Before
+/// building the next block the proposer waits up to this long (from the decision) for the
+/// precommits of validators it heard from recently, so its last_commit credits them
+/// (like CometBFT's timeout_commit, but only while someone live is missing).
+const LATE_PRECOMMIT_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+/// A validator counts as live for that wait if one of its votes arrived this recently.
+const LIVE_VALIDATOR_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Where the time of one height goes (for the `⏱️ [TM]` log line). Only measures.
 #[derive(Default)]
@@ -103,6 +110,22 @@ enum WalEntry {
     Signed { step: u8, round: u64, id: [u8; 32] },
 }
 
+/// Makes sure the log ends at a line boundary before more is appended: a complete last
+/// record only gets its newline, a partial one is cut off.
+fn end_last_wal_line(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return Ok(());
+    }
+    let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
+    if serde_json::from_slice::<WalEntry>(&bytes[start..]).is_ok() {
+        std::io::Write::write_all(&mut f, b"\n")?;
+    } else {
+        f.set_len(start as u64)?;
+    }
+    f.sync_data()
+}
+
 fn kind_code(kind: TimeoutKind) -> u8 {
     match kind {
         TimeoutKind::Propose => 0,
@@ -144,7 +167,29 @@ pub struct TmDriver {
     pending_compact: Option<(TmCompactProposal, std::net::SocketAddr)>,
     /// VIP-004: conflicting messages signed by one key at the current height.
     equivocations: crate::open_staking::EquivocationTracker,
+    /// When the current height was entered (= the previous one decided or applied).
+    entered_at: std::time::Instant,
+    /// Last time a valid vote of each active validator arrived.
+    last_heard: HashMap<NodeId, std::time::Instant>,
+    /// Block (hash) of the current height already executed successfully, with its
+    /// receipts: another copy of it (the compact and the full form, or a later round
+    /// proposing it again) is not executed again. Same height = same base state.
+    executed: Option<([u8; 32], Vec<crate::account::ExecutionReceipt>)>,
+    /// Number of proposal executions (observability and tests).
+    pub proposal_executions: u64,
+    /// Proposal requests answered at the current height for rounds still askable, by (peer IP, round, full form).
+    /// Keyed by IP, not socket address: reconnecting does not renew a peer's budget.
+    answered: HashMap<(std::net::IpAddr, u64, bool), u8>,
 }
+
+/// Answers to proposal requests: per peer IP, round and form (twice: an answer may be lost
+/// with a broken link), and per peer IP over the rounds still askable (the budget renews as
+/// rounds advance, so a long height never stops being answered). Each answer can be a few
+/// MiB and asking costs a few bytes. A peer cannot use up anyone else's budget.
+const MAX_ANSWERS_PER_REQUEST: u8 = 2;
+const MAX_ANSWERS_PER_PEER: usize = 8;
+/// Rounds around the current one that a proposal is answered for.
+const ANSWER_ROUND_WINDOW: u64 = 2;
 
 impl TmDriver {
     pub fn new(
@@ -176,6 +221,11 @@ impl TmDriver {
             timing: HeightTiming::default(),
             pending_compact: None,
             equivocations: Default::default(),
+            entered_at: std::time::Instant::now(),
+            last_heard: HashMap::new(),
+            executed: None,
+            proposal_executions: 0,
+            answered: HashMap::new(),
         })
     }
 
@@ -196,6 +246,7 @@ impl TmDriver {
         }
         if next != self.height {
             // Moved by a block from the network / sync, or first tick after start-up.
+            self.keep_precommits_of_applied_block(node).await;
             self.enter_height(next);
         }
         if self.sm.is_none() && self.wal_path(self.height).exists() {
@@ -247,6 +298,35 @@ impl TmDriver {
         self.replay_future = true;
         self.timing = HeightTiming::default();
         self.pending_compact = None;
+        self.entered_at = std::time::Instant::now();
+        self.executed = None;
+        self.answered.clear();
+    }
+
+    /// The block of the height this engine was deciding arrived from the network: the
+    /// precommits the engine holds for it (ours included) still count for its certificate.
+    async fn keep_precommits_of_applied_block(&mut self, node: &SharedNode) {
+        let Some(sm) = &self.sm else { return };
+        let mut n = node.write().await;
+        if sm.height() != n.height || n.height == 0 {
+            return;
+        }
+        let (round, id) = (n.last_commit_round, n.latest_block_hash);
+        for (pk, sig) in sm.precommits_for(round, id) {
+            let vote = Vote {
+                chain_id: self.chain_id.clone(), height: n.height, round, block_hash: id,
+                vote_type: VoteType::PreCommit, validator_pubkey: pk, signature: sig,
+            };
+            n.add_late_precommit(&vote);
+        }
+    }
+
+    /// Whether to hold the next block back a moment for precommits still on their way:
+    /// only right after the decision, and only for validators heard from recently (an
+    /// offline validator never delays anything).
+    fn waiting_for_late_precommits(&self, missing: &[[u8; 32]]) -> bool {
+        self.entered_at.elapsed() < LATE_PRECOMMIT_WAIT
+            && missing.iter().any(|pk| self.last_heard.get(pk).map_or(false, |t| t.elapsed() < LIVE_VALIDATOR_WINDOW))
     }
 
     /// Starts the engine for `self.height` (replaying the WAL if one exists).
@@ -281,14 +361,21 @@ impl TmDriver {
         // Replay a WAL left by a crash, then keep appending to it.
         let path = self.wal_path(self.height);
         let mut replay: Vec<Input> = Vec::new();
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            for line in content.lines() {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Err(e) = end_last_wal_line(&path, &bytes) {
+                eprintln!("💥 [TM] Cannot repair WAL {}: {}. Not participating in this height.", path.display(), e);
+                self.sm = None;
+                return;
+            }
+            // An unreadable line is skipped, not the end: every record of a signature after
+            // it still stops this validator from signing something else.
+            for line in String::from_utf8_lossy(&bytes).lines() {
                 match serde_json::from_str::<WalEntry>(line) {
                     Ok(WalEntry::Input(i)) => replay.push(i),
                     Ok(WalEntry::Signed { step, round, id }) => {
                         self.signed.insert((step, round), id);
                     }
-                    Err(_) => break, // torn last line from the crash
+                    Err(_) => {} // torn line from a crash or a full disk
                 }
             }
             println!("♻️ [TM] Resuming height #{} from WAL ({} inputs, {} signed messages)",
@@ -331,7 +418,30 @@ impl TmDriver {
             P2PPayload::TmVote(v) => v.chain_id == self.chain_id && v.verify().is_ok(),
             _ => false,
         };
-        if !ok || h < self.height || h == 0 {
+        if !ok || h == 0 {
+            return;
+        }
+        if h < self.height {
+            // A precommit for the block just decided that missed its certificate: kept for
+            // the next block's last_commit, and relayed once so the next proposer has it.
+            if let P2PPayload::TmVote(v) = &msg {
+                if h + 1 == self.height && v.vote_type == VoteType::PreCommit && v.block_hash != NIL {
+                    // Copies of precommits already credited (the usual case) need no write lock.
+                    let wanted = {
+                        let n = node.read().await;
+                        // Everything add_late_precommit checks except the signature (already
+                        // verified): a precommit that cannot be added never takes the write lock.
+                        n.height == h && n.latest_block_hash == v.block_hash && v.round == n.last_commit_round
+                            && !n.last_committed_signatures.iter().any(|c| c.validator_pubkey == v.validator_pubkey)
+                            && n.validator_set.active_validators().iter().any(|a| a.public_key == v.validator_pubkey)
+                    };
+                    let added = wanted && node.write().await.add_late_precommit(v);
+                    if added {
+                        self.last_heard.insert(v.validator_pubkey, std::time::Instant::now());
+                        pm.lock().await.broadcast(msg.clone(), from).await;
+                    }
+                }
+            }
             return;
         }
         // Only messages signed by active validators are kept or relayed (anyone can
@@ -345,6 +455,12 @@ impl TmDriver {
             .iter().any(|v| v.public_key == signer);
         if !is_validator {
             return;
+        }
+        if let P2PPayload::TmVote(v) = &msg {
+            if v.vote_type == VoteType::PreCommit {
+                // bounded: only active validators get here
+                self.last_heard.insert(v.validator_pubkey, std::time::Instant::now());
+            }
         }
         if h > self.height || self.height == 0 {
             if self.future.len() < MAX_FUTURE_MESSAGES {
@@ -425,12 +541,28 @@ impl TmDriver {
                 } else {
                     Err("a new block does not name its signer as proposer".to_string())
                 };
+                let block_hash = proposal.block.hash();
+                let known = self.executed.as_ref().filter(|(h, _)| *h == block_hash).map(|(_, r)| r.clone());
                 let result = match snap {
+                    // The body check above passed, so this copy carries the same txs.
+                    Ok(_) if known.is_some() => {
+                        if rebuilt {
+                            proposal.block.receipts = known.unwrap_or_default();
+                            let msg = P2PPayload::TmProposal(proposal.clone());
+                            pm.lock().await.broadcast(msg.clone(), from).await;
+                            self.remember_for_gossip(&msg);
+                        }
+                        Ok(())
+                    }
                     Ok(snap) => {
                         let block = proposal.block.clone();
+                        self.proposal_executions += 1;
                         match off_runtime(async move { FullNode::execute_proposal(snap, &block).await }).await {
                             Ok((exec, receipts)) => {
                                 node.read().await.store_execution(exec);
+                                if proposal.height == self.height {
+                                    self.executed = Some((block_hash, receipts.clone()));
+                                }
                                 if rebuilt {
                                     // Same receipts as the proposer's (receipts_root checked).
                                     proposal.block.receipts = receipts;
@@ -546,14 +678,61 @@ impl TmDriver {
     /// The txs of a proposal we hold for (height, round) with these hashes.
     pub fn proposal_txs_for(&self, height: u64, round: u64, missing: &str) -> Option<Vec<Transaction>> {
         let wanted: HashSet<[u8; 32]> = crate::p2p::decode_hashes(missing).ok()?.into_iter().collect();
-        let p = self.proposal_for(height, round)?;
-        Some(p.block.transactions.into_iter().filter(|t| wanted.contains(&t.tx_hash())).collect())
+        let p = self.held_proposal(height, round)?;
+        Some(p.block.transactions.iter().filter(|t| wanted.contains(&t.tx_hash())).cloned().collect())
+    }
+
+    /// Takes one answer from the peer's budget (see MAX_ANSWERS_PER_*), if any is left.
+    /// Only for an answer that exists and is about to be sent (`answer_request`).
+    pub fn may_answer(&mut self, peer: std::net::SocketAddr, height: u64, round: u64, full: bool) -> bool {
+        let current = self.sm.as_ref().map_or(0, |sm| sm.round());
+        if height != self.height || round > current.saturating_add(ANSWER_ROUND_WINDOW) || round.saturating_add(ANSWER_ROUND_WINDOW) < current {
+            return false;
+        }
+        let ip = peer.ip();
+        self.answered.retain(|&(_, r, _), _| r.saturating_add(ANSWER_ROUND_WINDOW) >= current);
+        let used: usize = self.answered.iter().filter(|((i, _, _), _)| *i == ip).map(|(_, &n)| n as usize).sum();
+        if used >= MAX_ANSWERS_PER_PEER {
+            return false;
+        }
+        let n = self.answered.entry((ip, round, full)).or_insert(0);
+        if *n >= MAX_ANSWERS_PER_REQUEST {
+            return false;
+        }
+        *n += 1;
+        true
+    }
+
+    /// Gives back an answer that could not be queued for the peer.
+    pub fn answer_not_sent(&mut self, peer: std::net::SocketAddr, round: u64, full: bool) {
+        if let Some(n) = self.answered.get_mut(&(peer.ip(), round, full)) {
+            *n = n.saturating_sub(1);
+        }
+    }
+
+    /// The answer to a peer's request for the proposal of (height, round) (`missing` empty)
+    /// or for some of its txs, if we hold it and the peer's budget allows it.
+    pub fn answer_request(&mut self, peer: std::net::SocketAddr, height: u64, round: u64, missing: &str) -> Option<P2PPayload> {
+        // Nothing is copied (a proposal can be megabytes) before the budget allows it.
+        self.held_proposal(height, round)?;
+        if !self.may_answer(peer, height, round, missing.is_empty()) {
+            return None;
+        }
+        if missing.is_empty() {
+            self.proposal_for(height, round).map(P2PPayload::TmProposalFull)
+        } else {
+            self.proposal_txs_for(height, round, missing).map(|txs| P2PPayload::TmProposalTxs { height, round, txs })
+        }
     }
 
     /// A full proposal we hold for (height, round), to answer a TmProposalRequest.
     pub fn proposal_for(&self, height: u64, round: u64) -> Option<TmProposal> {
+        self.held_proposal(height, round).cloned()
+    }
+
+    fn held_proposal(&self, height: u64, round: u64) -> Option<&TmProposal> {
         self.gossip.iter().find_map(|m| match m {
-            P2PPayload::TmProposal(p) if p.height == height && p.round == round && p.block.receipts.len() == p.block.transactions.len() => Some(p.clone()),
+            P2PPayload::TmProposal(p) if p.height == height && p.round == round && p.block.receipts.len() == p.block.transactions.len() => Some(p),
             _ => None,
         })
     }
@@ -581,11 +760,16 @@ impl TmDriver {
     fn wal_append(&mut self, entry: &WalEntry, sync: bool) -> Result<(), String> {
         let f = self.wal.as_mut().ok_or("WAL not open")?;
         let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
-        writeln!(f, "{}", line).map_err(|e| e.to_string())?;
-        if sync {
-            f.sync_data().map_err(|e| e.to_string())?;
+        let before = f.metadata().map_err(|e| e.to_string())?.len();
+        let mut written = f.write_all(format!("{}\n", line).as_bytes()).map_err(|e| e.to_string());
+        if written.is_ok() && sync {
+            written = f.sync_data().map_err(|e| e.to_string());
         }
-        Ok(())
+        if written.is_err() {
+            // A partial line (full disk) would swallow the next record appended to it.
+            let _ = f.set_len(before);
+        }
+        written
     }
 
     /// Feeds one input (and everything it causes) through the engine. `record` = append
@@ -737,6 +921,9 @@ impl TmDriver {
             if n.height + 1 != self.height || n.mempool.is_empty() {
                 return None;
             }
+            if n.height > 0 && self.waiting_for_late_precommits(&n.missing_from_last_commit()) {
+                return None; // retried on the next tick (pending_value stays set)
+            }
             n.build_inputs().ok()?
         };
         // Built and executed with no lock held (see FullNode::build_block); stored after.
@@ -845,5 +1032,40 @@ fn message_round(msg: &P2PPayload) -> u64 {
         P2PPayload::TmProposal(p) => p.round,
         P2PPayload::TmVote(v) => v.round,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::genesis::{GenesisConfig, GenesisValidator};
+    use crate::p2p::PeerManager;
+    use tokio::sync::{Mutex, RwLock};
+
+    /// Only a precommit shows that a validator is sending precommits: one that only
+    /// prevotes must not hold every block back.
+    #[tokio::test]
+    async fn only_precommits_make_the_proposer_wait_for_a_validator() {
+        let (mut cfg, key) = GenesisConfig::default_testnet();
+        let other = SigningKey::from_bytes(&[21u8; 32]);
+        let pk = other.verifying_key().to_bytes();
+        let address = crate::account::address_to_hex(&crate::chain_hash::hash256(&pk));
+        cfg.validator_allowlist.push(address.clone());
+        cfg.initial_validators.push(GenesisValidator { address, stake: "32000000000000000000".into(), public_key: hex::encode(pk) });
+        cfg.validator_count = 2;
+        cfg.tendermint_activation_height = Some(1);
+        let dir = std::env::temp_dir().join(format!("vera_heard_{}", rand::random::<u64>()));
+        let node = Arc::new(RwLock::new(FullNode::load_or_init(&dir, &cfg, Some(key.clone())).unwrap()));
+        let (timer_tx, _timer_rx) = mpsc::channel(64);
+        let mut d = TmDriver::new(&cfg.chain_id, Some(key), &dir.to_string_lossy(), timer_tx, Arc::new(AtomicU64::new(0))).unwrap();
+        let pm = Arc::new(Mutex::new(PeerManager::new(&cfg.chain_id, Arc::new(SigningKey::from_bytes(&[9u8; 32])), vec![])));
+        d.tick(&node, &pm).await;
+        let prevote = Vote::new(&cfg.chain_id, 1, 0, [0u8; 32], VoteType::PreVote, &other);
+        d.on_message(&node, &pm, P2PPayload::TmVote(prevote), None).await;
+        assert!(!d.waiting_for_late_precommits(&[pk]), "a prevote alone");
+        let precommit = Vote::new(&cfg.chain_id, 1, 0, [0u8; 32], VoteType::PreCommit, &other);
+        d.on_message(&node, &pm, P2PPayload::TmVote(precommit), None).await;
+        assert!(d.waiting_for_late_precommits(&[pk]));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -7,11 +7,11 @@ use ed25519_dalek::SigningKey;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-use vera_blockchain::p2p::{
-    HandshakeMsg, P2PPayload, P2PService,
-    recv_p2p_message, send_p2p_message,
-    SeedFailureType, should_log,
-};
+mod common;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use vera_blockchain::p2p::link::{self, LinkError, Network, Responder};
+use vera_blockchain::p2p::transport::{answer, Status};
+use vera_blockchain::p2p::{P2PService, SeedFailureType, should_log};
 
 #[tokio::test]
 async fn test_seed_fake_silent_yields_handshake_ack_timeout() {
@@ -26,8 +26,8 @@ async fn test_seed_fake_silent_yields_handshake_ack_timeout() {
 
     tokio::spawn(async move {
         if let Ok((mut socket, _)) = listener.accept().await {
-            // Read incoming handshake message from client
-            let _ = recv_p2p_message(&mut socket).await;
+            // Read the first handshake message
+            let _ = socket.read_exact(&mut [0u8; link::HELLO_LEN]).await;
             // Sleep without sending any HandshakeAck to force HandshakeAck timeout
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
@@ -61,13 +61,14 @@ async fn test_seed_wrong_chain_id_yields_chain_mismatch_reason() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_addr = listener.local_addr().unwrap();
 
-    tokio::spawn(async move {
-        if let Ok((mut socket, _)) = listener.accept().await {
-            let _ = recv_p2p_message(&mut socket).await;
-            // Send HandshakeAck with wrong chain_id
-            let wrong_ack = HandshakeMsg::new("alien-chain-999", 50, &mock_key);
-            let _ = send_p2p_message(&mut socket, &P2PPayload::HandshakeAck(wrong_ack)).await;
-        }
+    let alien = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut hello = [0u8; link::HELLO_LEN];
+        socket.read_exact(&mut hello).await.unwrap();
+        let net = Network { chain_id: "alien-chain-999".into(), genesis: [0; 32] };
+        let refused = Responder::accept(&net, &mock_key, &hello).err();
+        let _ = socket.shutdown().await;
+        refused
     });
 
     let (service, _pm) = P2PService::new(
@@ -82,9 +83,10 @@ async fn test_seed_wrong_chain_id_yields_chain_mismatch_reason() {
     assert!(res.is_err(), "Expected connection error with wrong chain_id");
     let err = res.err().unwrap();
     println!("Captured expected error: {}", err);
-    assert_eq!(err.kind, SeedFailureType::AckRejected, "Expected AckRejected failure kind");
-    assert!(err.contains("alien-chain-999"), "Error message must mention peer chain 'alien-chain-999', got: {}", err);
-    assert!(err.contains("Network incompatibility"), "Error message must indicate network incompatibility, got: {}", err);
+    // the other chain refuses at the first message; we see it close, and say what that may be
+    assert_eq!(alien.await.unwrap(), Some(LinkError::WrongNetwork));
+    assert_eq!(err.kind, SeedFailureType::AckEof);
+    assert!(err.contains("chain or genesis"), "got: {}", err);
 }
 
 #[tokio::test]
@@ -235,11 +237,11 @@ async fn test_seed_reconnect_yields_recovery_line() {
 
     // Now start responding on the mock server
     tokio::spawn(async move {
-        if let Ok((mut socket, _)) = listener.accept().await {
-            if let Ok(P2PPayload::Handshake(_)) = recv_p2p_message(&mut socket).await {
-                let ack = HandshakeMsg::new("vera-testnet-1", 100, &mock_key);
-                let _ = send_p2p_message(&mut socket, &P2PPayload::HandshakeAck(ack)).await;
-            }
+        if let Ok((socket, _)) = listener.accept().await {
+            let peer = answer(socket, &common::net(), &mock_key, Status { height: 100, features: 0 }).await;
+            // held open until the test ends
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(peer);
         }
     });
 

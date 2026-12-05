@@ -3941,6 +3941,7 @@ name = "vera-blockchain"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "k256",
@@ -3950,9 +3951,11 @@ dependencies = [
  "revm",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tiny-keccak",
  "tokio",
  "vera-engine-v2",
+ "zeroize",
 ]
 
 [[package]]

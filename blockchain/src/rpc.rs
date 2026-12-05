@@ -893,7 +893,9 @@ impl RpcHandler {
                 Ok(serde_json::to_value("0x3b9aca00").unwrap())
             }
             "eth_getBlockByNumber" | "eth_getBlockByHash" => {
-                let n = node.read().await;
+                // Blocks are read from disk with no node lock held (a block read and decode
+                // under the lock delayed block application and admissions).
+                let n = BlockReadView::of(node).await;
                 let is_by_hash = req.method == "eth_getBlockByHash";
                 let param0 = req.params.as_array()
                     .and_then(|arr| arr.get(0))
@@ -1051,7 +1053,9 @@ impl RpcHandler {
                                 "s": format!("0x{}", hex::encode(&pending_tx.signature[32..]))
                             });
                         } else if let Some(&(block_h, tx_idx)) = n.tx_index.get(&target_arr) {
-                            if let Ok(Some(block)) = n.storage.load_block(block_h) {
+                            let (storage, evm_chain_id) = (n.storage.clone(), n.evm_chain_id);
+                            drop(n); // read the block with no node lock held
+                            if let Ok(Some(block)) = storage.load_block(block_h) {
                                 if let Some(tx) = block.transactions.get(tx_idx) {
                                     found_tx_val = serde_json::json!({
                                         "hash": format!("0x{}", clean),
@@ -1066,7 +1070,7 @@ impl RpcHandler {
                                         "gasPrice": format!("0x{:x}", tx.gas_price),
                                         "input": format!("0x{}", hex::encode(&tx.program)),
                                         "type": "0x2",
-                                        "chainId": format!("0x{:x}", n.evm_chain_id),
+                                        "chainId": format!("0x{:x}", evm_chain_id),
                                         "v": "0x1",
                                         "r": format!("0x{}", hex::encode(&tx.signature[..32])),
                                         "s": format!("0x{}", hex::encode(&tx.signature[32..]))
@@ -1214,7 +1218,9 @@ impl RpcHandler {
                         target_arr.copy_from_slice(&target_bytes);
 
                         if let Some(&(block_h, tx_idx)) = n.tx_index.get(&target_arr) {
-                            if let Ok(Some(block)) = n.storage.load_block(block_h) {
+                            let storage = n.storage.clone();
+                            drop(n); // read the block with no node lock held
+                            if let Ok(Some(block)) = storage.load_block(block_h) {
                                 if let Some(tx) = block.transactions.get(tx_idx) {
                                     let receipt = block.receipts.get(tx_idx);
                                     let gas_used = receipt.map(|r| r.gas_used).unwrap_or(21000);
@@ -1225,6 +1231,8 @@ impl RpcHandler {
                                         cumulative_gas += block.receipts.get(i).map(|r| r.gas_used).unwrap_or(21000);
                                     }
 
+                                    // logIndex is the log's position in the block (Ethereum).
+                                    let first_log: usize = block.receipts.iter().take(tx_idx).map(|r| r.logs.len()).sum();
                                     let logs: Vec<serde_json::Value> = receipt.map(|r| {
                                         r.logs.iter().enumerate().map(|(l_idx, l)| {
                                             serde_json::json!({
@@ -1235,7 +1243,7 @@ impl RpcHandler {
                                                 "transactionHash": format!("0x{}", clean),
                                                 "transactionIndex": format!("0x{:x}", tx_idx),
                                                 "blockHash": format!("0x{}", hex::encode(block.hash())),
-                                                "logIndex": format!("0x{:x}", l_idx),
+                                                "logIndex": format!("0x{:x}", first_log + l_idx),
                                                 "removed": false
                                             })
                                         }).collect()
@@ -1421,7 +1429,6 @@ impl RpcHandler {
                 let scan = run_scan(to_clamped - from_clamped + 1, move || {
                     let started = std::time::Instant::now();
                     let mut matched_logs = Vec::new();
-                    let mut log_idx_counter = 0usize;
 
                     for h in from_clamped..=to_clamped {
                         if started.elapsed() > SCAN_BUDGET {
@@ -1433,9 +1440,13 @@ impl RpcHandler {
                         if let Ok(Some(block)) = storage.load_block(h) {
                             storage.note_events(&block);
                             let b_hash = format!("0x{}", hex::encode(block.hash()));
+                            // Position of each log in its block, whether or not it matches.
+                            let mut log_idx_counter = 0usize;
                             for (tx_idx, receipt) in block.receipts.iter().enumerate() {
                                 let tx_hash = block.transactions.get(tx_idx).map(|t| format!("0x{}", hex::encode(t.tx_hash()))).unwrap_or_default();
                                 for log in &receipt.logs {
+                                    let log_index = log_idx_counter;
+                                    log_idx_counter += 1;
                                     let log_addr_hex = hex::encode(&log.address[12..32]).to_lowercase();
                                     if let Some(ref set) = address_filter {
                                         if !set.contains(&log_addr_hex) {
@@ -1471,10 +1482,9 @@ impl RpcHandler {
                                             "transactionHash": tx_hash,
                                             "transactionIndex": format!("0x{:x}", tx_idx),
                                             "blockHash": b_hash,
-                                            "logIndex": format!("0x{:x}", log_idx_counter),
+                                            "logIndex": format!("0x{:x}", log_index),
                                             "removed": false
                                         }));
-                                        log_idx_counter += 1;
                                     }
                                 }
                             }
@@ -1649,8 +1659,8 @@ impl RpcHandler {
                     .and_then(|arr| arr.get(0))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
-                let n = node.read().await;
-                match n.storage.load_block(height) {
+                let storage = node.read().await.storage.clone();
+                match storage.load_block(height) {
                     Ok(Some(b)) => Ok(serde_json::to_value(b).unwrap()),
                     Ok(None) => Ok(Value::Null),
                     Err(e) => Err(e),
@@ -2002,6 +2012,22 @@ impl RpcHandler {
                 }),
             },
         }
+    }
+}
+
+/// What the block reads of the RPC need from the node, copied under the lock (cheap), so
+/// that reading and decoding a block from disk happens with no lock held.
+struct BlockReadView {
+    storage: crate::storage::PersistentStorage,
+    height: u64,
+    latest_block_hash: [u8; 32],
+    evm_chain_id: u64,
+}
+
+impl BlockReadView {
+    async fn of(node: &SharedNode) -> Self {
+        let n = node.read().await;
+        Self { storage: n.storage.clone(), height: n.height, latest_block_hash: n.latest_block_hash, evm_chain_id: n.evm_chain_id }
     }
 }
 

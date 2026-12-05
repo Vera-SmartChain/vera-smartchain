@@ -69,19 +69,34 @@ pub struct MerkleProof {
 
 /// Compact Sparse Merkle Tree (CSMT) Jellyfish-style.
 ///
-/// Values live in a shared `base` map plus a private `delta` of changes since the last
-/// `compact`, so `clone()` is O(changes) instead of O(accounts): mempool admission and
-/// block validation simulate on clones of the whole state.
+/// Values live in a shared `base` map, shared read-only `layers` and a small private
+/// `delta`, so `clone()` costs O(FREEZE_AT) at most instead of O(accounts) or O(changes):
+/// mempool admission and block validation simulate on clones of the whole state, under
+/// the node lock.
+///
+/// A delta reaching FREEZE_AT entries becomes a new shared layer. Layers are merged so that
+/// each is more than twice the size of the next newer one (at most log2(changes) layers;
+/// each change copied O(log) times). `compact` folds everything into `base` when no clone
+/// shares it; while a clone is alive (an RPC call, a block being checked) it cannot, and
+/// the changes stay in layers instead.
 #[derive(Debug, Clone)]
 pub struct CSMT {
     root_node: TreeNode,
     base: Arc<HashMap<[u8; 32], Vec<u8>>>,
+    /// Oldest first; newer layers override older ones and `base`.
+    layers: Vec<Arc<HashMap<[u8; 32], Vec<u8>>>>,
+    /// `layers[fresh_from..]` (and `delta`) hold the changes since the last `compact`.
+    fresh_from: usize,
     delta: HashMap<[u8; 32], Vec<u8>>,
     /// Keys by their last 20 bytes (EVM-style address lookup in the RPC, which used to scan
-    /// every account). Same base/delta sharing as the values. Not used by consensus.
+    /// every account). Same sharing as the values. Not used by consensus.
     suffix_base: Arc<HashMap<[u8; 20], Vec<[u8; 32]>>>,
+    suffix_layers: Vec<Arc<HashMap<[u8; 20], Vec<[u8; 32]>>>>,
     suffix_delta: HashMap<[u8; 20], Vec<[u8; 32]>>,
 }
+
+/// Size at which the private delta becomes a shared layer.
+const FREEZE_AT: usize = 4096;
 
 fn suffix20(key: &[u8; 32]) -> [u8; 20] {
     let mut s = [0u8; 20];
@@ -89,13 +104,48 @@ fn suffix20(key: &[u8; 32]) -> [u8; 20] {
     s
 }
 
+fn take_layer<K: Clone + Eq + std::hash::Hash, V: Clone>(layer: Arc<HashMap<K, V>>) -> HashMap<K, V> {
+    Arc::try_unwrap(layer).unwrap_or_else(|shared| (*shared).clone())
+}
+
+/// Merges the newest layers of `layers[from..]` until each is more than twice the next.
+fn merge_layers<K: Clone + Eq + std::hash::Hash, V: Clone>(
+    layers: &mut Vec<Arc<HashMap<K, V>>>,
+    from: usize,
+    merge: impl Fn(&mut HashMap<K, V>, &HashMap<K, V>),
+) {
+    while layers.len() >= from + 2 {
+        let n = layers.len();
+        if layers[n - 1].len() * 2 < layers[n - 2].len() {
+            break;
+        }
+        let newer = layers.pop().expect("two layers");
+        let mut older = take_layer(layers.pop().expect("two layers"));
+        merge(&mut older, &newer);
+        layers.push(Arc::new(older));
+    }
+}
+
+fn merge_values(older: &mut HashMap<[u8; 32], Vec<u8>>, newer: &HashMap<[u8; 32], Vec<u8>>) {
+    older.extend(newer.iter().map(|(k, v)| (*k, v.clone())));
+}
+
+fn merge_suffixes(older: &mut HashMap<[u8; 20], Vec<[u8; 32]>>, newer: &HashMap<[u8; 20], Vec<[u8; 32]>>) {
+    for (suffix, keys) in newer {
+        older.entry(*suffix).or_default().extend(keys.iter().copied());
+    }
+}
+
 impl CSMT {
     pub fn new() -> Self {
         Self {
             root_node: TreeNode::Empty,
             base: Arc::new(HashMap::new()),
+            layers: Vec::new(),
+            fresh_from: 0,
             delta: HashMap::new(),
             suffix_base: Arc::new(HashMap::new()),
+            suffix_layers: Vec::new(),
             suffix_delta: HashMap::new(),
         }
     }
@@ -105,17 +155,40 @@ impl CSMT {
     }
 
     pub fn get(&self, key: &[u8; 32]) -> Option<&Vec<u8>> {
-        self.delta.get(key).or_else(|| self.base.get(key))
+        if let Some(v) = self.delta.get(key) {
+            return Some(v);
+        }
+        for layer in self.layers.iter().rev() {
+            if let Some(v) = layer.get(key) {
+                return Some(v);
+            }
+        }
+        self.base.get(key)
+    }
+
+    /// Whether the delta or a layer newer than `layer` holds `key` (`layer` = layers.len()
+    /// stands for `base`, older than every layer).
+    fn shadowed(&self, key: &[u8; 32], layer: usize) -> bool {
+        self.delta.contains_key(key)
+            || self.layers.iter().skip(if layer == self.layers.len() { 0 } else { layer + 1 }).any(|l| l.contains_key(key))
     }
 
     /// Number of stored keys.
     pub fn len(&self) -> usize {
-        self.base.len() + self.delta.keys().filter(|k| !self.base.contains_key(*k)).count()
+        if self.layers.is_empty() {
+            return self.base.len() + self.delta.keys().filter(|k| !self.base.contains_key(*k)).count();
+        }
+        self.iter().count()
     }
 
-    /// All (key, value) pairs; changed values override the shared base.
+    /// All (key, value) pairs, each key once with its current value.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8; 32], &Vec<u8>)> {
-        self.delta.iter().chain(self.base.iter().filter(move |(k, _)| !self.delta.contains_key(*k)))
+        let n = self.layers.len();
+        let layered = self.layers.iter().enumerate()
+            .flat_map(move |(i, l)| l.iter().filter(move |(k, _)| !self.shadowed(k, i)));
+        self.delta.iter()
+            .chain(layered)
+            .chain(self.base.iter().filter(move |(k, _)| !self.shadowed(k, n)))
     }
 
     pub fn insert(&mut self, key: [u8; 32], value: Vec<u8>) {
@@ -125,35 +198,70 @@ impl CSMT {
         }
         self.delta.insert(key, value);
         self.root_node = Self::insert_at(&self.root_node, key, val_hash, 0);
+        if self.delta.len() >= FREEZE_AT {
+            self.freeze(self.fresh_from);
+        }
     }
 
-    /// Keys changed since the last `compact` (with their current values).
+    /// Turns the private delta into a shared layer, merging within `layers[from..]`.
+    fn freeze(&mut self, from: usize) {
+        if !self.delta.is_empty() {
+            self.layers.push(Arc::new(std::mem::take(&mut self.delta)));
+            merge_layers(&mut self.layers, from, merge_values);
+        }
+        if !self.suffix_delta.is_empty() {
+            self.suffix_layers.push(Arc::new(std::mem::take(&mut self.suffix_delta)));
+            merge_layers(&mut self.suffix_layers, 0, merge_suffixes);
+        }
+    }
+
+    /// Keys changed since the last `compact` (with their current values), sorted.
     pub fn delta_entries(&self) -> Vec<([u8; 32], Vec<u8>)> {
-        let mut v: Vec<_> = self.delta.iter().map(|(k, val)| (*k, val.clone())).collect();
+        let mut changed: HashMap<[u8; 32], &Vec<u8>> = HashMap::new();
+        for layer in &self.layers[self.fresh_from..] {
+            changed.extend(layer.iter().map(|(k, v)| (*k, v)));
+        }
+        changed.extend(self.delta.iter().map(|(k, v)| (*k, v)));
+        let mut v: Vec<_> = changed.into_iter().map(|(k, val)| (k, val.clone())).collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
 
-    /// Folds `delta` into `base` when no clone shares the base any more (O(changes)).
-    /// Call after replacing the canonical state; a no-op while clones are alive.
+    /// Ends the current set of changes (see `delta_entries`). Folds the layers and the
+    /// delta into `base` when no clone shares it (O(changes)); otherwise keeps them in
+    /// shared layers. Call after replacing the canonical state. Contents and root are
+    /// unchanged.
     pub fn compact(&mut self) {
-        if !self.delta.is_empty() {
-            if let Some(base) = Arc::get_mut(&mut self.base) {
-                base.extend(self.delta.drain());
+        if let Some(base) = Arc::get_mut(&mut self.base) {
+            // Every clone holds `base`, so none is alive: the layers are ours alone.
+            for layer in self.layers.drain(..) {
+                base.extend(take_layer(layer));
             }
+            base.extend(self.delta.drain());
+            self.fresh_from = 0;
+        } else {
+            self.freeze(0);
+            self.fresh_from = self.layers.len();
         }
-        if !self.suffix_delta.is_empty() {
-            if let Some(idx) = Arc::get_mut(&mut self.suffix_base) {
-                for (suffix, keys) in self.suffix_delta.drain() {
-                    idx.entry(suffix).or_default().extend(keys);
-                }
+        if let Some(idx) = Arc::get_mut(&mut self.suffix_base) {
+            for layer in self.suffix_layers.drain(..) {
+                merge_suffixes(idx, &take_layer(layer));
             }
+            merge_suffixes(idx, &std::mem::take(&mut self.suffix_delta));
+        } else if !self.suffix_delta.is_empty() {
+            self.suffix_layers.push(Arc::new(std::mem::take(&mut self.suffix_delta)));
+            merge_layers(&mut self.suffix_layers, 0, merge_suffixes);
         }
     }
 
     /// Keys whose last 20 bytes are `suffix`, in insertion order (RPC address lookup).
     pub fn keys_with_suffix20(&self, suffix: &[u8; 20]) -> Vec<[u8; 32]> {
         let mut out: Vec<[u8; 32]> = self.suffix_base.get(suffix).cloned().unwrap_or_default();
+        for layer in &self.suffix_layers {
+            if let Some(more) = layer.get(suffix) {
+                out.extend(more.iter().copied());
+            }
+        }
         if let Some(more) = self.suffix_delta.get(suffix) {
             out.extend(more.iter().copied());
         }

@@ -142,3 +142,25 @@ Validators decide by on-chain vote, weighted by stake:
   - Testnet-1: 5 blocks
 - **Liveness Slashing:** missing 10 blocks means jailing and a 1% slash. The slashed stake
   goes to the stability pool.
+
+---
+
+## 8. Testnet-1 balances observed on 2026-12-02 (chain height 2299)
+
+These are facts read from the public testnet state, recorded so that supply can be reconciled.
+
+| Account | Balance | Note |
+|---|---|---|
+| Zero address (`0x00…00`) | 1.117124 VERA | Not a burn destination and not part of the 70/15/15 split. It includes 1.0 VERA sent there by a plain transfer in block 730 (2026-10-24) from the genesis account. |
+| Stability pool (`0x…5afe`) | 0.657597 VERA | 0.64 VERA from two liveness slashes (1% of 32 VERA each) plus 0.017597 VERA from the fee split. |
+| Burn address (`0x…dead`) | 0.017597 VERA | Matches the 15% burn share of fees. |
+| Genesis account (`0x596b…2df3`) | about 934 VERA | Testnet faucet and test reserve. |
+| Governance (`0xd129…0ea5`) | 9.99999999999999782 VERA | One transaction signed so far (validator allowlist entry). |
+
+Two points follow from this table:
+
+- Sending funds to the zero address does **not** remove them from the supply accounting of the
+  protocol accounts. Use the burn address above if a burn is intended.
+- The liveness slash is applied during block execution and its target validator is not stored
+  anywhere queryable yet, so the per-validator history of the two slashes above cannot be listed
+  from chain data today.

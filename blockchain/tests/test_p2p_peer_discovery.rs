@@ -44,22 +44,6 @@ fn announce_freshness_window() {
     assert!(unusable.verify("vera-testnet-1", now()).is_err());
 }
 
-#[test]
-fn old_handshake_without_features_still_decodes() {
-    // A v0.2.4.x handshake has no `features` field: must decode as features = 0.
-    let key = SigningKey::generate(&mut OsRng);
-    let hs = HandshakeMsg::new("vera-testnet-1", 5, &key);
-    let mut v = serde_json::to_value(&P2PPayload::Handshake(hs)).unwrap();
-    v["Handshake"].as_object_mut().unwrap().remove("features");
-    match serde_json::from_value::<P2PPayload>(v).unwrap() {
-        P2PPayload::Handshake(old) => {
-            assert_eq!(old.features, 0);
-            assert!(old.verify("vera-testnet-1", 30).is_ok(), "signature does not cover features");
-        }
-        _ => panic!("wrong payload"),
-    }
-}
-
 #[tokio::test]
 async fn discovery_store_dial_and_broadcast_rules() {
     let my_key = SigningKey::generate(&mut OsRng);

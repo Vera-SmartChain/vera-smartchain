@@ -7,9 +7,11 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use vera_blockchain::p2p::{recv_p2p_message, send_p2p_message, HandshakeMsg, P2PPayload, P2PService};
+use vera_blockchain::p2p::P2PService;
+mod common;
+use common::{from, join};
 
 async fn server() -> SocketAddr {
     let (event_tx, rx) = mpsc::channel(64);
@@ -18,22 +20,14 @@ async fn server() -> SocketAddr {
     Arc::new(service).start("127.0.0.1:0".parse().unwrap()).await.unwrap()
 }
 
-async fn from(ip: &str, addr: SocketAddr) -> TcpStream {
-    let s = TcpSocket::new_v4().unwrap();
-    s.bind(format!("{ip}:0").parse().unwrap()).unwrap();
-    s.connect(addr).await.unwrap()
-}
-
 /// True if the other side closed the connection within `wait`.
 async fn closed_within(s: &mut TcpStream, wait: Duration) -> bool {
     let mut b = [0u8; 1];
     matches!(tokio::time::timeout(wait, s.read(&mut b)).await, Ok(Ok(0)) | Ok(Err(_)))
 }
 
-async fn handshake(s: &mut TcpStream) -> bool {
-    let hs = HandshakeMsg::new("vera-testnet-1", 1, &SigningKey::generate(&mut OsRng));
-    send_p2p_message(s, &P2PPayload::Handshake(hs)).await.is_ok()
-        && matches!(tokio::time::timeout(Duration::from_secs(2), recv_p2p_message(s)).await, Ok(Ok(P2PPayload::HandshakeAck(_))))
+async fn handshake(s: TcpStream) -> bool {
+    join(s, &SigningKey::generate(&mut OsRng), 1).await.is_some()
 }
 
 #[tokio::test]
@@ -53,7 +47,7 @@ async fn silent_connections_are_bounded_and_others_still_get_in() {
     }
     println!("one address: {open} of 40 silent connections kept");
     assert!(open <= 4, "{open} connections of one address kept before identification");
-    assert!(handshake(&mut from("127.0.0.2", addr).await).await, "another address must still get in");
+    assert!(handshake(from("127.0.0.2", addr).await).await, "another address must still get in");
 
     // many addresses
     let mut many = Vec::new();

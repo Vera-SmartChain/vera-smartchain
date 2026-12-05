@@ -66,7 +66,7 @@ sudo systemctl enable --now vera-node
 ---
 
 ### Step 3: Wait for Synchronization
-Compare local block height against the remote network RPC until synchronized:
+Compare local block height against the remote network RPC until synchronized. The node must also be connected to at least one peer (`--min-peers`, default 1):
 ```bash
 vera_cli syncwait
 ```

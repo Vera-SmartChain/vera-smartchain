@@ -1,10 +1,13 @@
 pub mod messages;
 pub mod wire;
+pub mod link;
+pub mod transport;
 pub mod peer_manager;
 
 pub use messages::*;
 pub use wire::*;
 pub use peer_manager::*;
+use transport::{Connected, HandshakeError};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -136,6 +139,14 @@ pub struct P2PService {
     pub tx_queue_bytes: Arc<std::sync::atomic::AtomicUsize>,
     pub local_height: Arc<AtomicU64>,
     pub seed_trackers: Arc<Mutex<std::collections::HashMap<SocketAddr, SeedConnTracker>>>,
+    /// Hash of block 0: a link belongs to one chain and one genesis. Set before `start`.
+    pub genesis: [u8; 32],
+    /// Node key last seen at an address we dialed: a connected key is not dialed again.
+    dialed_keys: Arc<Mutex<std::collections::HashMap<SocketAddr, [u8; 32]>>>,
+    /// Handshake starts allowed per address and network group.
+    hello_rate: Arc<std::sync::Mutex<HelloRate>>,
+    /// When a peer still speaking the previous protocol was last reported, by address.
+    old_protocol_seen: Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, std::time::Instant>>>,
     /// Inbound connections that have not identified themselves yet, by address.
     pending: Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
 }
@@ -156,6 +167,58 @@ pub fn dequeued(queued_bytes: &std::sync::atomic::AtomicUsize, tx: &crate::trans
 /// validators do not count against the total, so strangers cannot keep them out.
 pub const MAX_PENDING_HANDSHAKES: usize = 32;
 pub const MAX_PENDING_HANDSHAKES_PER_IP: usize = 4;
+/// Unidentified inbound connections from one network group (see `netgroup`).
+pub const MAX_PENDING_HANDSHAKES_PER_NETGROUP: usize = 8;
+/// Misbehaviour points for a handshake no honest node sends (see `PeerManager::penalize`).
+pub const HANDSHAKE_VIOLATION_POINTS: u32 = 25;
+
+/// Handshakes an unknown address may start: a burst, then a steady rate. The cap on
+/// pending handshakes bounds how many run at once; this bounds how much work they cost.
+pub const HELLO_BURST_PER_IP: f64 = 10.0;
+pub const HELLO_PER_SEC_PER_IP: f64 = 0.5;
+pub const HELLO_BURST_PER_NETGROUP: f64 = 30.0;
+pub const HELLO_PER_SEC_PER_NETGROUP: f64 = 2.0;
+const HELLO_TABLE_MAX: usize = 4096;
+/// A peer still on the previous protocol is reported at most this often.
+const OLD_PROTOCOL_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+#[derive(Default)]
+pub struct HelloRate {
+    ips: std::collections::HashMap<std::net::IpAddr, (f64, std::time::Instant)>,
+    groups: std::collections::HashMap<Vec<u8>, (f64, std::time::Instant)>,
+}
+
+fn refill<K: std::hash::Hash + Eq + Clone>(table: &mut std::collections::HashMap<K, (f64, std::time::Instant)>, key: &K, burst: f64, rate: f64, now: std::time::Instant) -> f64 {
+    if table.len() >= HELLO_TABLE_MAX && !table.contains_key(key) {
+        table.retain(|_, (tokens, at)| *tokens + now.saturating_duration_since(*at).as_secs_f64() * rate < burst);
+        if table.len() >= HELLO_TABLE_MAX {
+            return 0.0; // full of busy entries: no new ones
+        }
+    }
+    let entry = table.entry(key.clone()).or_insert((burst, now));
+    entry.0 = (entry.0 + now.saturating_duration_since(entry.1).as_secs_f64() * rate).min(burst);
+    entry.1 = now;
+    entry.0
+}
+
+impl HelloRate {
+    /// Takes one handshake from both allowances, if both have one.
+    pub fn allow(&mut self, ip: std::net::IpAddr, now: std::time::Instant) -> bool {
+        let group = netgroup(&ip);
+        let by_ip = refill(&mut self.ips, &ip, HELLO_BURST_PER_IP, HELLO_PER_SEC_PER_IP, now);
+        let by_group = refill(&mut self.groups, &group, HELLO_BURST_PER_NETGROUP, HELLO_PER_SEC_PER_NETGROUP, now);
+        if by_ip < 1.0 || by_group < 1.0 {
+            return false;
+        }
+        if let Some(e) = self.ips.get_mut(&ip) {
+            e.0 -= 1.0;
+        }
+        if let Some(e) = self.groups.get_mut(&group) {
+            e.0 -= 1.0;
+        }
+        true
+    }
+}
 
 /// One place in `P2PService::pending`, freed when dropped.
 struct PendingPlace {
@@ -200,6 +263,10 @@ impl P2PService {
             tx_queue_bytes: Default::default(),
             local_height,
             seed_trackers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            genesis: [0u8; 32],
+            dialed_keys: Default::default(),
+            hello_rate: Default::default(),
+            old_protocol_seen: Default::default(),
             pending: Default::default(),
         };
 
@@ -214,6 +281,7 @@ impl P2PService {
             .map_err(|e| format!("Failed to get local address of P2P listener: {}", e))?;
 
         println!("🌐 [P2P Wire] Listener listening for peer-to-peer connections on {}", local_addr);
+        println!("🔐 [P2P Wire] VERA Link v1: chain {}, genesis 0x{}", self.chain_id, hex::encode(self.genesis));
         self.peer_manager.lock().await.listen_port = local_addr.port();
 
         // 1. Inbound connection loop
@@ -259,7 +327,7 @@ impl P2PService {
     /// Handles an incoming TCP connection
     async fn handle_inbound_connection(
         &self,
-        mut socket: TcpStream,
+        socket: TcpStream,
         remote_addr: SocketAddr,
     ) -> Result<(), String> {
         let t_conn = std::time::Instant::now();
@@ -275,47 +343,56 @@ impl P2PService {
         let place = {
             let mut map = self.pending.lock().map_err(|_| "pending connection table unavailable".to_string())?;
             let here = map.get(&ip).copied().unwrap_or(0);
-            if here >= MAX_PENDING_HANDSHAKES_PER_IP || (!known && map.values().sum::<usize>() >= MAX_PENDING_HANDSHAKES) {
+            let group = netgroup(&ip);
+            let in_group: usize = if known { 0 } else { map.iter().filter(|(a, _)| netgroup(a) == group).map(|(_, n)| *n).sum() };
+            if here >= MAX_PENDING_HANDSHAKES_PER_IP
+                || (!known && (map.values().sum::<usize>() >= MAX_PENDING_HANDSHAKES || in_group >= MAX_PENDING_HANDSHAKES_PER_NETGROUP))
+            {
                 return Ok(()); // dropping the socket closes it; not logged, a flood would fill the disk
             }
             *map.entry(ip).or_insert(0) += 1;
             PendingPlace { pending: Arc::clone(&self.pending), ip }
         };
 
-        // 2. Await authenticated initial Handshake
-        let hs_msg = match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            recv_handshake_message(&mut socket)
-        ).await {
-            Err(_) => return Err(format!("Handshake timeout with peer {} after {} ms", remote_addr, t_conn.elapsed().as_millis())),
-            Ok(Err(e)) => return Err(format!("Handshake read error with peer {} after {} ms: {}", remote_addr, t_conn.elapsed().as_millis(), e)),
-            Ok(Ok(msg)) => msg,
-        };
-
-        let remote_handshake = match hs_msg {
-            P2PPayload::Handshake(hs) => hs,
-            other => return Err(format!("First message from {} is not Handshake: received '{}'", remote_addr, other.type_name())),
-        };
-
-        // Validate cryptographic signature and chain_id
-        remote_handshake.verify(&self.chain_id, 30)
-            .map_err(|e| format!("Handshake verification failed from {}: {}", remote_addr, e))?;
-
-        // 3. Respond with HandshakeAck signed with actual local height
-        let local_height = self.local_height.load(Ordering::Relaxed);
-        let my_ack = HandshakeMsg::new(&self.chain_id, local_height, &self.signing_key);
-        send_p2p_message(&mut socket, &P2PPayload::HandshakeAck(my_ack)).await
-            .map_err(|e| format!("Failed to send HandshakeAck to {}: {}", remote_addr, e))?;
-        // Self-connection: refuse only AFTER the ack, so the dialing side (also us) sees
-        // its own key in the ack and stops dialing that address.
-        if remote_handshake.node_pubkey == self.signing_key.verifying_key().to_bytes() {
-            return Err(format!("Refusing self-connection from {} (our own node key)", remote_addr));
+        if !known && !self.hello_rate.lock().map_or(false, |mut r| r.allow(ip, std::time::Instant::now())) {
+            return Ok(()); // closed without a line, as above
         }
+
+        // 2. The handshake: the session exists once the peer's STATUS arrives
+        let connected = match transport::answer(socket, &self.network(), &self.signing_key, self.status()).await {
+            Ok(c) => c,
+            Err(HandshakeError::Link(link::LinkError::BadMagic)) => {
+                let now = std::time::Instant::now();
+                if let Ok(mut seen) = self.old_protocol_seen.lock() {
+                    seen.retain(|_, at| now.duration_since(*at) < OLD_PROTOCOL_LOG_EVERY);
+                    if seen.len() < HELLO_TABLE_MAX && !seen.contains_key(&ip) {
+                        seen.insert(ip, now);
+                        println!("⚠️ [P2P Wire] {} speaks the previous protocol: it must upgrade to connect (logged at most every 10 minutes)", remote_addr);
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                // Another network or version is a misconfiguration, not counted.
+                if let HandshakeError::Link(link::LinkError::BadSignature | link::LinkError::BadConfirmation | link::LinkError::BadKey | link::LinkError::WeakSecret) = e {
+                    self.peer_manager.lock().await.penalize(&remote_addr, None, HANDSHAKE_VIOLATION_POINTS, "invalid handshake");
+                }
+                return Err(format!("Handshake with {} failed after {} ms: {}", remote_addr, t_conn.elapsed().as_millis(), e));
+            }
+        };
 
         drop(place); // identified
 
-        // 4. Connection established: create channels and register in PeerManager
-        self.spawn_peer_worker(socket, remote_addr, remote_handshake.node_pubkey, remote_handshake.height, false, remote_handshake.features).await
+        // 3. Connection established: create channels and register in PeerManager
+        self.spawn_peer_worker(connected, remote_addr, false).await
+    }
+
+    fn network(&self) -> link::Network {
+        link::Network { chain_id: self.chain_id.clone(), genesis: self.genesis }
+    }
+
+    fn status(&self) -> transport::Status {
+        transport::Status { height: self.local_height.load(Ordering::Relaxed), features: OWN_FEATURES }
     }
 
     /// Establishes outbound connection to a seed node
@@ -334,6 +411,14 @@ impl P2PService {
                 return Err(SeedFailure::new(SeedFailureType::Admission, format!("Local admission rejected: {}", e)));
             }
         }
+        let expected = {
+            let known = self.dialed_keys.lock().await.get(&seed_addr).copied();
+            let pm = self.peer_manager.lock().await;
+            if known.map_or(false, |k| pm.is_connected_to(&k)) {
+                return Ok(false); // that node is connected, whichever side dialed
+            }
+            pm.announced_key_at(&seed_addr)
+        };
 
         // Print connecting only on first attempt (when no failure tracker exists for this seed)
         let is_first_attempt = {
@@ -344,7 +429,7 @@ impl P2PService {
             println!("🔗 [P2P Wire] Connecting to seed node {}", seed_addr);
         }
         let t_tcp = std::time::Instant::now();
-        let mut socket = match tokio::time::timeout(
+        let socket = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
             TcpStream::connect(seed_addr)
         ).await {
@@ -365,105 +450,60 @@ impl P2PService {
             Ok(Ok(s)) => s,
         };
 
-        // 2. Send Handshake with actual local height
+        // 2. The handshake, up to the peer's STATUS
         let t_hs = std::time::Instant::now();
-        let local_height = self.local_height.load(Ordering::Relaxed);
-        let my_hs = HandshakeMsg::new(&self.chain_id, local_height, &self.signing_key);
-        if let Err(e) = send_p2p_message(&mut socket, &P2PPayload::Handshake(my_hs)).await {
-            let ms = t_hs.elapsed().as_millis();
-            return Err(SeedFailure::new(
-                SeedFailureType::HsSend,
-                format!("Handshake send failed after {} ms: {}", ms, e),
-            ));
-        }
-
-        // 3. Await HandshakeAck with dedicated timeout
-        let t_ack = std::time::Instant::now();
-        let ack_msg = match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            recv_handshake_message(&mut socket)
-        ).await {
-            Err(_) => {
-                let ms = t_ack.elapsed().as_millis();
-                return Err(SeedFailure::new(
-                    SeedFailureType::AckTimeout,
-                    format!("HandshakeAck timeout after {} ms", ms),
-                ));
+        let connected = match transport::dial(socket, &self.network(), &self.signing_key, expected, self.status()).await {
+            Ok(c) => c,
+            Err(HandshakeError::Link(link::LinkError::OwnKey)) => {
+                // Our own IP is in the seed list: remember it and stop dialing it.
+                println!("ℹ️ [P2P Wire] Seed {} is this node itself; it will not be dialed again", seed_addr);
+                self.peer_manager.lock().await.self_addrs.insert(seed_addr);
+                return Ok(false);
             }
-            Ok(Err(e)) => {
-                let ms = t_ack.elapsed().as_millis();
-                if e.contains("early eof") || e.contains("closed") || e.contains("EOF") {
-                    return Err(SeedFailure::new(
-                        SeedFailureType::AckEof,
-                        format!("HandshakeAck read EOF after {} ms (peer closed connection)", ms),
-                    ));
-                } else {
-                    return Err(SeedFailure::new(
-                        SeedFailureType::AckReadErr,
-                        format!("HandshakeAck read error after {} ms: {}", ms, e),
-                    ));
-                }
-            }
-            Ok(Ok(msg)) => msg,
-        };
-
-        // 4. Verify message type
-        let remote_ack = match ack_msg {
-            P2PPayload::HandshakeAck(ack) => ack,
-            other => {
-                let ms = t_ack.elapsed().as_millis();
-                return Err(SeedFailure::new(
-                    SeedFailureType::AckUnexpected,
-                    format!("Unexpected response after {} ms: received message type '{}' instead of HandshakeAck", ms, other.type_name()),
-                ));
+            Err(e) => {
+                let ms = t_hs.elapsed().as_millis();
+                return Err(match e {
+                    HandshakeError::Timeout => SeedFailure::new(SeedFailureType::AckTimeout, format!("HandshakeAck timeout after {} ms", ms)),
+                    HandshakeError::Io(e) if e.contains("eof") || e.contains("closed") || e.contains("EOF") || e.contains("reset") => SeedFailure::new(
+                        SeedFailureType::AckEof, format!("HandshakeAck read EOF after {} ms (peer closed connection; it may run another version, chain or genesis, or be refusing us)", ms)),
+                    HandshakeError::Io(e) => SeedFailure::new(SeedFailureType::AckReadErr, format!("HandshakeAck read error after {} ms: {}", ms, e)),
+                    HandshakeError::Link(e) => SeedFailure::new(SeedFailureType::AckRejected, format!("HandshakeAck verification rejected: {:?}", e)),
+                });
             }
         };
+        self.dialed_keys.lock().await.insert(seed_addr, connected.peer);
 
-        // 5. Verify cryptographic signature, chain_id, and clock skew
-        remote_ack.verify(&self.chain_id, 30)
-            .map_err(|e| SeedFailure::new(
-                SeedFailureType::AckRejected,
-                format!("HandshakeAck verification rejected: {}", e),
-            ))?;
-
-        if remote_ack.node_pubkey == self.signing_key.verifying_key().to_bytes() {
-            // Our own IP is in the seed list: remember it and stop dialing it.
-            println!("ℹ️ [P2P Wire] Seed {} is this node itself; it will not be dialed again", seed_addr);
-            self.peer_manager.lock().await.self_addrs.insert(seed_addr);
-            return Ok(false);
-        }
-
+        self.spawn_peer_worker(connected, seed_addr, true).await
+            .map_err(|e| SeedFailure::new(SeedFailureType::Admission, format!("Local admission rejected: {}", e)))?;
         println!("✅ [P2P Wire] Authenticated connection established with seed {}", seed_addr);
-
-        self.spawn_peer_worker(socket, seed_addr, remote_ack.node_pubkey, remote_ack.height, true, remote_ack.features).await
-            .map_err(|e| SeedFailure::new(SeedFailureType::Admission, format!("Failed to spawn peer worker: {}", e)))?;
         Ok(true)
     }
 
     /// Spawns async read/write worker for connected peer with synchronized cancellation and socket cleanup
     async fn spawn_peer_worker(
         &self,
-        socket: TcpStream,
+        connected: Connected,
         remote_addr: SocketAddr,
-        node_pubkey: [u8; 32],
-        height: u64,
         is_outbound: bool,
-        features: u32,
     ) -> Result<(), String> {
-        let (mut reader, mut writer) = socket.into_split();
+        let Connected { peer: node_pubkey, status, mut reader, mut writer } = connected;
+        let (height, features) = (status.height, status.features);
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<P2PPayload>(128);
         let (prio_tx, mut prio_rx) = mpsc::channel::<P2PPayload>(PRIORITY_QUEUE_LEN);
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
 
         let connected_at = std::time::Instant::now();
-        let last_sent = Arc::new(std::sync::Mutex::new(if is_outbound { Some("Handshake") } else { Some("HandshakeAck") }));
-        let last_received = Arc::new(std::sync::Mutex::new(if is_outbound { Some("HandshakeAck") } else { Some("Handshake") }));
+        let last_sent = Arc::new(std::sync::Mutex::new(Some("Status")));
+        let last_received = Arc::new(std::sync::Mutex::new(Some("Status")));
         let disconnect_logged = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        // Register in PeerManager
+        // Decide the slot and register under one lock: an eviction happens only for a peer
+        // that is registered at once, and concurrent handshakes cannot all pass the limits.
         {
             let mut pm = self.peer_manager.lock().await;
+            pm.admit_identified(&remote_addr, &node_pubkey, is_outbound)
+                .map_err(|e| format!("Admission rejected for {}: {}", remote_addr, e))?;
             pm.add_peer(remote_addr, node_pubkey, height, is_outbound, outgoing_tx.clone(), cancel_tx.clone(), conn_id);
             pm.set_features(&remote_addr, features);
             pm.set_priority_channel(&remote_addr, prio_tx);
@@ -527,7 +567,7 @@ impl P2PService {
                         if let Ok(mut guard) = last_sent_write.lock() {
                             *guard = Some(msg.type_name());
                         }
-                        if let Err(e) = send_p2p_message(&mut writer, &msg).await {
+                        if let Err(e) = writer.send(&msg).await {
                             if !disconnect_logged_write.swap(true, Ordering::Relaxed) {
                                 eprintln!("🔌 [P2P Wire] Peer {} write error after {:.2}s: {}",
                                     remote_addr, connected_at_write.elapsed().as_secs_f64(), e);
@@ -543,7 +583,7 @@ impl P2PService {
                                 if let Ok(mut guard) = last_sent_write.lock() {
                                     *guard = Some(msg.type_name());
                                 }
-                                if let Err(e) = send_p2p_message(&mut writer, &msg).await {
+                                if let Err(e) = writer.send(&msg).await {
                                     if !disconnect_logged_write.swap(true, Ordering::Relaxed) {
                                         let dur = connected_at_write.elapsed();
                                         let ls = last_sent_write.lock().ok().and_then(|g| *g).unwrap_or("None");
@@ -565,7 +605,6 @@ impl P2PService {
             }
 
             // Explicit TCP socket shutdown & close
-            use tokio::io::AsyncWriteExt;
             let _ = writer.shutdown().await;
             drop(writer);
 
@@ -603,7 +642,7 @@ impl P2PService {
                         }
                         break;
                     }
-                    res = recv_p2p_message(&mut reader) => {
+                    res = reader.recv() => {
                         match res {
                             Ok(mut payload) => {
                                 // Unsigned data nothing reads: dropped before the message
@@ -736,7 +775,6 @@ impl P2PService {
                                                 (None, None)
                                             }
                                         }
-                                        _ => (None, None),
                                     }
                                 }; // pm lock dropped immediately here!
 

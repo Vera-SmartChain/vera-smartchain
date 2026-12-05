@@ -25,7 +25,73 @@ pub struct PersistentStorage {
     pub mempool_dir: PathBuf,
     /// Heights whose block is known to carry no events (shared by all clones), so event
     /// queries need not read them. Filled as blocks are saved or read; not persisted.
-    without_events: std::sync::Arc<std::sync::RwLock<std::collections::HashSet<u64>>>,
+    without_events: std::sync::Arc<std::sync::RwLock<HeightRanges>>,
+}
+
+/// Most ranges `HeightRanges` keeps (a few hundred KiB at most).
+pub const MAX_HEIGHT_RANGES: usize = 16_384;
+
+/// A set of heights kept as disjoint inclusive ranges, with at most MAX_HEIGHT_RANGES of
+/// them: a long run of blocks without events costs one entry. When full, the lowest range
+/// is forgotten (a cache: a forgotten height is only read again, never misreported).
+#[derive(Default, Debug)]
+pub struct HeightRanges {
+    /// start -> end (inclusive), non-overlapping and non-adjacent.
+    ranges: std::collections::BTreeMap<u64, u64>,
+}
+
+impl HeightRanges {
+    pub fn contains(&self, h: u64) -> bool {
+        self.ranges.range(..=h).next_back().map_or(false, |(_, &end)| h <= end)
+    }
+
+    pub fn insert(&mut self, h: u64) {
+        if self.contains(h) {
+            return;
+        }
+        let below = self.ranges.range(..h).next_back().map(|(&s, &e)| (s, e)).filter(|&(_, e)| e.checked_add(1) == Some(h));
+        let above = h.checked_add(1).and_then(|n| self.ranges.get(&n).map(|&e| (n, e)));
+        match (below, above) {
+            (Some((s, _)), Some((n, e))) => {
+                self.ranges.remove(&n);
+                self.ranges.insert(s, e);
+            }
+            (Some((s, _)), None) => {
+                self.ranges.insert(s, h);
+            }
+            (None, Some((n, e))) => {
+                self.ranges.remove(&n);
+                self.ranges.insert(h, e);
+            }
+            (None, None) => {
+                self.ranges.insert(h, h);
+            }
+        }
+        while self.ranges.len() > MAX_HEIGHT_RANGES {
+            self.ranges.pop_first();
+        }
+    }
+
+    pub fn remove(&mut self, h: u64) {
+        let Some((s, e)) = self.ranges.range(..=h).next_back().map(|(&s, &e)| (s, e)) else { return };
+        if h > e {
+            return;
+        }
+        self.ranges.remove(&s);
+        if s < h {
+            self.ranges.insert(s, h - 1);
+        }
+        if h < e {
+            self.ranges.insert(h + 1, e);
+        }
+        while self.ranges.len() > MAX_HEIGHT_RANGES {
+            self.ranges.pop_first();
+        }
+    }
+
+    pub fn range_count(&self) -> usize {
+        self.ranges.len()
+    }
 }
 
 impl PersistentStorage {
@@ -67,7 +133,7 @@ impl PersistentStorage {
         let block_filename = format!("{:012}.blk", block.header.height);
         let block_path = self.blocks_dir.join(block_filename);
         let block_bytes = block.to_bytes();
-        self.without_events.write().unwrap_or_else(|e| e.into_inner()).remove(&block.header.height);
+        self.without_events.write().unwrap_or_else(|e| e.into_inner()).remove(block.header.height);
         Self::atomic_write(&block_path, &block_bytes)?;
         self.note_events(block);
 
@@ -84,7 +150,7 @@ impl PersistentStorage {
     }
 
     pub fn known_without_events(&self, height: u64) -> bool {
-        self.without_events.read().unwrap_or_else(|e| e.into_inner()).contains(&height)
+        self.without_events.read().unwrap_or_else(|e| e.into_inner()).contains(height)
     }
 
     /// Records whether the stored block at this height carries events.
@@ -93,7 +159,7 @@ impl PersistentStorage {
         if block.receipts.iter().all(|r| r.logs.is_empty()) {
             set.insert(block.header.height);
         } else {
-            set.remove(&block.header.height);
+            set.remove(block.header.height);
         }
     }
 
@@ -249,20 +315,46 @@ impl PersistentStorage {
             .append(true)
             .open(self.state_dir.join(DELTA_LOG_FILE))
             .map_err(|e| format!("Error opening {}: {}", DELTA_LOG_FILE, e))?;
-        file.write_all(&rec).map_err(|e| format!("Error writing state delta: {}", e))?;
-        file.sync_data().map_err(|e| format!("Error syncing state delta: {}", e))?;
+        let before = file.metadata().map_err(|e| format!("Error reading {}: {}", DELTA_LOG_FILE, e))?.len();
+        let written = file.write_all(&rec).map_err(|e| format!("Error writing state delta: {}", e))
+            .and_then(|_| file.sync_data().map_err(|e| format!("Error syncing state delta: {}", e)));
+        if written.is_err() {
+            // A partial record (full disk) must not stay in front of the records appended
+            // later: reading stops at the first bad one. If even this fails, the next
+            // start finds the state does not match the latest block and refuses it.
+            let _ = file.set_len(before);
+        }
+        written
+    }
+
+    /// Cuts the delta log after its last complete record (a crash during an append leaves
+    /// a partial one, which would hide every record appended after it). Call only once the
+    /// loaded state is known to match the latest block.
+    pub fn truncate_torn_state_log(&self) -> Result<(), String> {
+        let path = self.state_dir.join(DELTA_LOG_FILE);
+        let (_, valid) = self.read_state_deltas(0, u64::MAX);
+        let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if (valid as u64) < len {
+            println!("🧹 Removing {} bytes of an unfinished record at the end of {}", len - valid as u64, DELTA_LOG_FILE);
+            fs::OpenOptions::new().write(true).open(&path)
+                .and_then(|f| f.set_len(valid as u64).and_then(|_| f.sync_all()))
+                .map_err(|e| format!("Error truncating {}: {}", DELTA_LOG_FILE, e))?;
+        }
         Ok(())
     }
 
     /// Delta records with snapshot_height < height <= max_height, in order. Stops at the first
-    /// torn or corrupt record (a crash in the middle of an append).
-    fn read_state_deltas(&self, after: u64, max_height: u64) -> Vec<(u64, Vec<([u8; 32], Vec<u8>)>)> {
+    /// torn or corrupt record (a crash in the middle of an append). Also returns the length
+    /// of the log up to that point.
+    #[allow(clippy::type_complexity)]
+    fn read_state_deltas(&self, after: u64, max_height: u64) -> (Vec<(u64, Vec<([u8; 32], Vec<u8>)>)>, usize) {
         let data = match fs::read(self.state_dir.join(DELTA_LOG_FILE)) {
             Ok(d) => d,
-            Err(_) => return Vec::new(),
+            Err(_) => return (Vec::new(), 0),
         };
         let mut out = Vec::new();
         let mut i = 0usize;
+        let mut valid = 0usize;
         let rd = |d: &[u8], at: usize, n: usize| -> Option<Vec<u8>> { d.get(at..at + n).map(|s| s.to_vec()) };
         while i < data.len() {
             let start = i;
@@ -295,11 +387,12 @@ impl PersistentStorage {
                 break;
             }
             i += 32;
+            valid = i;
             if height > after && height <= max_height {
                 out.push((height, entries));
             }
         }
-        out
+        (out, valid)
     }
 
     /// Loads CSMT snapshot from disk reconstructing deterministic tree
@@ -330,7 +423,7 @@ impl PersistentStorage {
             // Data written before incremental state: the snapshot IS the latest state.
             None => self.write_snapshot_height(latest)?,
             Some(snapshot_height) => {
-                for (_h, entries) in self.read_state_deltas(snapshot_height, latest) {
+                for (_h, entries) in self.read_state_deltas(snapshot_height, latest).0 {
                     for (k, v) in entries {
                         csmt.insert(k, v);
                     }
@@ -343,7 +436,8 @@ impl PersistentStorage {
 
     /// Saves mempool transactions for crash resilience
     pub fn save_mempool(&self, txs: &[Transaction]) -> Result<(), String> {
-        let json = serde_json::to_vec_pretty(txs).map_err(|e| format!("Error serializing mempool: {}", e))?;
+        // Compact JSON (the pretty form was several times larger; both load the same).
+        let json = serde_json::to_vec(txs).map_err(|e| format!("Error serializing mempool: {}", e))?;
         let mempool_file = self.mempool_dir.join("mempool.json");
         Self::atomic_write(&mempool_file, &json)?;
         Ok(())

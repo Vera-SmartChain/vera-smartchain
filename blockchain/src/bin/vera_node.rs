@@ -487,6 +487,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&local_height),
     );
     p2p_service.tx_event_tx = Some(gossip_tx_tx);
+    p2p_service.genesis = genesis.build_genesis_state()?.1.hash();
     let gossip_tx_bytes = Arc::clone(&p2p_service.tx_queue_bytes);
     let p2p_service = Arc::new(p2p_service);
     let p2p_addr: std::net::SocketAddr = format!("{}:{}", p2p_bind, p2p_port).parse()?;
@@ -526,6 +527,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut tick = tokio::time::interval(tokio::time::Duration::from_millis(50));
         let mut sync_tick_counter: u64 = 0;
         let full_prune_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mempool_saving = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sync_gate = SyncGate::default();
         // Costly gossiped transactions waiting to be checked; beyond this they are dropped
         // (peers send pending ones again).
@@ -564,7 +566,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     if sync_tick_counter % 20 == 0 {
-                        event_node.write().await.flush_mempool_if_dirty();
+                        // Validators' connections are protected from eviction (any address).
+                        let keys: std::collections::HashSet<[u8; 32]> = event_node.read().await
+                            .validator_set.active_validators().iter().map(|v| v.public_key).collect();
+                        {
+                            let mut pm = event_pm.lock().await;
+                            pm.validator_keys = keys;
+                            pm.prune_discovered();
+                        }
+                        // Saved with no node lock held, one save at a time.
+                        if !mempool_saving.load(Ordering::Relaxed) {
+                            let to_save = event_node.write().await.take_mempool_to_save();
+                            if let Some((storage, txs)) = to_save {
+                                mempool_saving.store(true, Ordering::Relaxed);
+                                let (saving, node) = (Arc::clone(&mempool_saving), Arc::clone(&event_node));
+                                tokio::spawn(async move {
+                                    let saved = tokio::task::spawn_blocking(move || storage.save_mempool(&txs).is_ok()).await.unwrap_or(false);
+                                    if !saved {
+                                        node.write().await.mempool_dirty = true; // retried next second
+                                    }
+                                    saving.store(false, Ordering::Relaxed);
+                                });
+                            }
+                        }
                         // Full mempool prune (re-executes pending txs: seconds with tens of
                         // thousands pending) in its own task, on a state copy, one at a time:
                         // neither consensus nor RPC waits for it.
@@ -890,13 +914,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tm.on_compact_proposal(&event_node, &event_pm, compact, peer_addr).await;
                 }
                 P2PEvent::TmProposalRequest { peer_addr, height, round, missing } => {
-                    let reply = if missing.is_empty() {
-                        tm.proposal_for(height, round).map(P2PPayload::TmProposalFull)
-                    } else {
-                        tm.proposal_txs_for(height, round, &missing).map(|txs| P2PPayload::TmProposalTxs { height, round, txs })
-                    };
-                    if let Some(reply) = reply {
-                        event_pm.lock().await.send_priority(&peer_addr, reply);
+                    if let Some(reply) = tm.answer_request(peer_addr, height, round, &missing) {
+                        if !event_pm.lock().await.send_priority(&peer_addr, reply) {
+                            tm.answer_not_sent(peer_addr, round, missing.is_empty());
+                        }
                     }
                 }
                 P2PEvent::TmProposalTxs { peer_addr, height, round, txs } => {
@@ -905,7 +926,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 P2PEvent::PeerAnnounce { peer_addr, announce } => {
                     // Authorization = the on-chain validator set (governance allowlist +
                     // stake): only ACTIVE validators get stored, relayed and dialed.
-                    let is_active = event_node.write().await.validator_set.active_validators()
+                    let is_active = event_node.read().await.validator_set.active_validators()
                         .iter().any(|v| v.public_key == announce.node_pubkey);
                     if !is_active {
                         continue;

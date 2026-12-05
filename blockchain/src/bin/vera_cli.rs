@@ -718,6 +718,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut remote_url = env::var("VERA_REMOTE_RPC_URL")
                 .unwrap_or_else(|_| "https://testnet-rpc.verachain.cloud".to_string());
             let mut local_url = rpc_url.clone();
+            // A node cut off from the network keeps the height it had, which on an
+            // idle chain equals the network's: height alone does not show it is synced.
+            let mut min_peers: u64 = 1;
 
             let mut i = 2;
             while i < args.len() {
@@ -729,6 +732,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     i += 2;
                 } else if args[i] == "--local" && i + 1 < args.len() {
                     local_url = args[i + 1].clone();
+                    i += 2;
+                } else if args[i] == "--min-peers" && i + 1 < args.len() {
+                    min_peers = args[i + 1].parse().unwrap_or(1);
                     i += 2;
                 } else {
                     i += 1;
@@ -744,6 +750,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "vera_blockNumber",
+                "params": []
+            });
+
+            let peers_payload = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "net_peerCount",
                 "params": []
             });
 
@@ -768,8 +781,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(_) => None,
                 };
 
+                let local_peers = match client.post(&local_url).json(&peers_payload).send().await {
+                    Ok(r) => r.json::<serde_json::Value>().await.ok().and_then(|j| parse_block_number(&j)),
+                    Err(_) => None,
+                };
+                let has_peers = min_peers == 0 || local_peers.is_some_and(|n| n >= min_peers);
+
                 if let (Some(lh), Some(rh)) = (local_h, remote_h) {
-                    if lh >= rh {
+                    if lh >= rh && has_peers {
                         println!("SYNCED at block #{}", lh);
                         return Ok(());
                     }
@@ -778,6 +797,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if last_log.elapsed().as_secs() >= 5 {
                     last_log = std::time::Instant::now();
                     match (local_h, remote_h) {
+                        (Some(lh), Some(rh)) if lh >= rh && !has_peers => {
+                            println!(
+                                "Waiting for peers: local #{} / network #{}, connected peers {} (need {})",
+                                lh,
+                                rh,
+                                local_peers.map_or_else(|| "unknown".to_string(), |n| n.to_string()),
+                                min_peers
+                            );
+                        }
                         (Some(lh), Some(rh)) => {
                             println!("Sync progress: local #{} / network #{}", lh, rh);
                         }
@@ -1362,7 +1390,7 @@ fn print_usage() {
     println!("  vera_cli --version");
     println!("  vera_cli keygen [--out <path>]");
     println!("  vera_cli status");
-    println!("  vera_cli syncwait [--timeout <seconds>] [--remote <url>] [--local <url>]");
+    println!("  vera_cli syncwait [--timeout <seconds>] [--remote <url>] [--local <url>] [--min-peers <n>]");
     println!("  vera_cli apply-validator --key-file <path> --operator <name>");
     println!("  vera_cli validator-status [--key-file <path>] [--address <hex>]");
     println!("  vera_cli approve-validator '<application_block>' [--gov-key <path>] [--treasury-key <path>]");

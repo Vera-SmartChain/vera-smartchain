@@ -276,6 +276,16 @@ impl<V: Value, S: Clone> Tendermint<V, S> {
         out
     }
 
+    /// Precommits received for `id` in `round` (read-only; e.g. to keep the ones of a block
+    /// that was applied from the network before this engine decided it).
+    pub fn precommits_for(&self, round: u64, id: ValueId) -> Vec<(NodeId, S)> {
+        self.precommits.get(&round).map_or_else(Vec::new, |votes| {
+            votes.iter()
+                .filter_map(|(from, vs)| vs.iter().find(|(v, _)| *v == Some(id)).map(|(_, sig)| (*from, sig.clone())))
+                .collect()
+        })
+    }
+
     pub fn on_timeout(&mut self, kind: TimeoutKind, height: u64, round: u64) -> Vec<Output<V, S>> {
         let mut out = Vec::new();
         if self.decided || height != self.height || round != self.round {

@@ -5,11 +5,11 @@ use rand::rngs::OsRng;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use vera_blockchain::block::{Block, BlockHeader};
 use vera_blockchain::consensus::{Vote, VoteType};
-use vera_blockchain::p2p::{recv_p2p_message, send_p2p_message, HandshakeMsg, P2PEvent, P2PPayload, P2PService};
+mod common;
+use vera_blockchain::p2p::{P2PEvent, P2PPayload, P2PService};
 use vera_blockchain::transaction::Transaction;
 use ed25519_dalek::SigningKey;
 
@@ -18,10 +18,8 @@ async fn an_altered_copy_does_not_hide_the_genuine_message() {
     let (event_tx, mut events) = mpsc::channel(64);
     let (service, _pm) = P2PService::new("vera-testnet-1", SigningKey::generate(&mut OsRng), vec![], event_tx, Arc::new(AtomicU64::new(1)));
     let addr = Arc::new(service).start("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let mut peer = TcpStream::connect(addr).await.unwrap();
     let key = SigningKey::generate(&mut OsRng);
-    send_p2p_message(&mut peer, &P2PPayload::Handshake(HandshakeMsg::new("vera-testnet-1", 1, &key))).await.unwrap();
-    recv_p2p_message(&mut peer).await.unwrap();
+    let mut peer = common::connect(addr, &key, 1).await;
 
     let tx = Transaction::new("vera-testnet-1", &key, 0, Some([3; 32]), 5, 30_000, 1, vec![]);
     let mut bad_tx = tx.clone();
@@ -48,7 +46,7 @@ async fn an_altered_copy_does_not_hide_the_genuine_message() {
     for (bad, good) in pairs {
         let name = good.type_name();
         for message in [&bad, &good, &good, &bad] {
-            send_p2p_message(&mut peer, message).await.unwrap();
+            peer.writer.send(message).await.unwrap();
         }
         let mut delivered = 0;
         while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
