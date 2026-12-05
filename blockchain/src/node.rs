@@ -715,6 +715,17 @@ impl FullNode {
         Ok(node)
     }
 
+    /// What the public RPC may say about the incident log: how many records of each type it
+    /// holds. The records themselves (what was rejected, from whom, by which check) stay in
+    /// `<data-dir>/security_incidents.json`, readable only on the node's own server.
+    pub fn security_incident_counts(&self) -> std::collections::BTreeMap<&str, u64> {
+        let mut counts = std::collections::BTreeMap::new();
+        for incident in &self.security_incidents {
+            *counts.entry(incident.threat_type.as_str()).or_insert(0) += 1;
+        }
+        counts
+    }
+
     /// Records an incident in the Security Incidents Log and persists to disk
     pub fn record_security_incident(&mut self, mut incident: SecurityIncident) {
         bound_incident(&mut incident);

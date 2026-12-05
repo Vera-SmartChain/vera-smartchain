@@ -67,6 +67,11 @@ async fn discovery_store_dial_and_broadcast_rules() {
     assert_eq!(targets.contains(&a1), my_pub < peer_pub);
     assert!(pm.discovery_dial_targets(&peer_pub).is_empty(), "never dial ourselves");
 
+    // A private node dials nothing it discovers: it talks only to its seed peers.
+    pm.private_peering = true;
+    assert!(pm.discovery_dial_targets(&my_pub).is_empty());
+    pm.private_peering = false;
+
     // Discovery payloads only reach peers that advertised the capability.
     let (old_tx, mut old_rx) = mpsc::channel(8);
     let (new_tx, mut new_rx) = mpsc::channel(8);

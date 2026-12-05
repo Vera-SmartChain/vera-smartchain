@@ -161,6 +161,5 @@ Two points follow from this table:
 
 - Sending funds to the zero address does **not** remove them from the supply accounting of the
   protocol accounts. Use the burn address above if a burn is intended.
-- The liveness slash is applied during block execution and its target validator is not stored
-  anywhere queryable yet, so the per-validator history of the two slashes above cannot be listed
-  from chain data today.
+- These two slashes happened before the node kept a record of who was slashed. Since v0.3.7-testnet
+  every node keeps a per-validator history: see [PENALTY-HISTORY.md](PENALTY-HISTORY.md).

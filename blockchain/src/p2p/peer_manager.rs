@@ -106,6 +106,9 @@ pub struct PeerManager {
     pub unverified_ips: HashMap<IpAddr, u32>,
     /// Our P2P listen port, set when the listener starts.
     pub listen_port: u16,
+    /// `--private-peering`: the node never announces its own address and never dials the
+    /// validators it learns about, so it talks only to its seed peers (its sentry nodes).
+    pub private_peering: bool,
     /// Addresses that turned out to be ourselves (e.g. our own IP listed as a seed):
     /// never dialed again.
     pub self_addrs: HashSet<SocketAddr>,
@@ -132,6 +135,7 @@ impl PeerManager {
             observed_ips: HashMap::new(),
             unverified_ips: HashMap::new(),
             listen_port: 0,
+            private_peering: false,
             self_addrs: HashSet::new(),
             validator_keys: HashSet::new(),
             scores: HashMap::new(),
@@ -367,6 +371,9 @@ impl PeerManager {
 
     /// Discovered validators we should dial now (see DISCOVERY_DIAL_GRACE_SECS).
     pub fn discovery_dial_targets(&self, my_pubkey: &[u8; 32]) -> Vec<SocketAddr> {
+        if self.private_peering {
+            return Vec::new();
+        }
         self.fresh_discovered()
             .filter(|d| &d.announce.node_pubkey != my_pubkey)
             // A key already connected is not dialed.

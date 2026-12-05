@@ -14,6 +14,19 @@ use vera_engine_v2::{canonical_encode, normalize, ComputationGraph};
 
 const CURRENT_VERSION: &str = vera_blockchain::NODE_VERSION;
 
+/// `println!` that does not panic when stdout is closed.
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(e) = writeln!(std::io::stdout(), $($arg)*) {
+            // A closed pipe (`| head`) is not a failure; the command still runs to its end.
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                panic!("failed printing to stdout: {e}");
+            }
+        }
+    }};
+}
+
 async fn check_new_version_notice() {
     let cache_dir = if Path::new("/var/lib/vera").is_dir() {
         Path::new("/var/lib/vera")
@@ -677,6 +690,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             //   vera_cli penalties checkpoint [--json]
             let mut mode = "list";
             let (mut address, mut from_height, mut limit, mut as_json) = (None::<String>, 0u64, 100u64, false);
+            let mut filtered = false;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -684,8 +698,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "checkpoint" => { mode = "checkpoint"; i += 1; }
                     "--json" => { as_json = true; i += 1; }
                     "--address" if i + 1 < args.len() => { address = Some(args[i + 1].clone()); i += 2; }
-                    "--from-height" if i + 1 < args.len() => { from_height = args[i + 1].parse().unwrap_or(0); i += 2; }
-                    "--limit" if i + 1 < args.len() => { limit = args[i + 1].parse().unwrap_or(100); i += 2; }
+                    flag @ ("--from-height" | "--limit") if i + 1 < args.len() => {
+                        let n: u64 = args[i + 1].parse().unwrap_or_else(|_| {
+                            eprintln!("{} needs a whole number, got '{}'", flag, args[i + 1]);
+                            std::process::exit(2);
+                        });
+                        if flag == "--limit" { limit = n; } else { from_height = n; }
+                        filtered = true;
+                        i += 2;
+                    }
+                    flag @ ("--address" | "--from-height" | "--limit") => {
+                        eprintln!("{} needs a value", flag);
+                        std::process::exit(2);
+                    }
                     other => { eprintln!("Unknown option: {}", other); std::process::exit(2); }
                 }
             }
@@ -694,9 +719,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "checkpoint" => "vera_getPenaltyLogCheckpoint",
                 _ => "vera_getPenalties",
             };
-            let mut opts = json!({"fromHeight": from_height, "limit": limit});
-            if let Some(a) = &address {
-                opts["address"] = json!(a);
+            if mode != "list" && (filtered || address.is_some()) {
+                eprintln!("'penalties {}' covers the whole network: it takes no --address, --from-height or --limit", mode);
+                std::process::exit(2);
+            }
+            let mut opts = json!({});
+            if mode == "list" {
+                opts = json!({"fromHeight": from_height, "limit": limit});
+                if let Some(a) = &address {
+                    opts["address"] = json!(a);
+                }
             }
             let payload = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": [opts]});
             let client = reqwest::Client::new();
@@ -1481,6 +1513,7 @@ fn print_usage() {
     println!("  vera_cli validators");
     println!("  vera_cli registry [--key-file <path> | <priv_hex>] <register|batch|revoke|set-fee|set-gas-price|set-registrar|set-issuer|remove-issuer> ...");
     println!("  vera_cli gov [--key-file <path> | <priv_hex>] <propose|vote|cancel|pause|unpause> ...");
+    println!("  vera_cli penalties [summary|checkpoint] [--address <hex>] [--from-height <n>] [--limit <n>] [--json]");
     println!("  vera_cli signraw <priv_hex> <dest_hex> <amount_wei> <start_nonce> <count> [gas_price_wei]");
     println!("  vera_cli assemble <source.json> <dest.json>");
     println!("  vera_cli disassemble <binary.vbc>");

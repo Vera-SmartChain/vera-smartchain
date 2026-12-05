@@ -59,6 +59,10 @@ Answer:
  "more":false,"nextFromHeight":null,"rollingHash":"0x…","chainHeight":2299}
 ```
 
+Parameters are read strictly. An unknown name, a value of the wrong type or a malformed address is
+refused (JSON-RPC error `-32602`, HTTP 400 on REST), never ignored: ignoring a filter would return
+every validator's history. The summary and the checkpoint cover the whole network and take no filter.
+
 At most 100 events come back per call; when `more` is true, repeat with `fromHeight` set to
 `nextFromHeight`. Other methods: `vera_getPenaltySummary` (folded monthly totals plus the hash) and
 `vera_getPenaltyLogCheckpoint` (`rollingHash`, `lastRecordHeight`, `chainHeight`, `writeFailures`).

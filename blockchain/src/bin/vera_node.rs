@@ -119,6 +119,9 @@ async fn maybe_announce_self(
         (n.chain_id.clone(), key)
     };
     let mut p = pm.lock().await;
+    if p.private_peering {
+        return;
+    }
     let addr = match external_addr {
         Some(a) => a,
         None => match (p.best_observed_ip(), p.listen_port) {
@@ -317,6 +320,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
+        // `println!` that does not panic when stdout is closed.
+        macro_rules! println {
+            ($($arg:tt)*) => {{
+                use std::io::Write as _;
+                if let Err(e) = writeln!(std::io::stdout(), $($arg)*) {
+                    // A closed pipe (`| head`) is not a failure; the command still runs to its end.
+                    if e.kind() != std::io::ErrorKind::BrokenPipe {
+                        panic!("failed printing to stdout: {e}");
+                    }
+                }
+            }};
+        }
         println!("VERA SmartChain Node v{} (Tendermint BFT, EVM compatible)", vera_blockchain::NODE_VERSION);
         println!("Usage: vera_node [OPTIONS]");
         println!();
@@ -331,6 +346,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  --p2p-bind <IP>          IP address to bind P2P wire (default: 0.0.0.0)");
         println!("  --seed-peers <IP:PORT>   Comma-separated list of seed peers for P2P sync");
         println!("  --external-addr <IP:PORT> Public P2P address announced to other validators (default: IP reported by peers + --p2p-port)");
+        println!("  --private-peering        Never announce this node's address and connect only to --seed-peers (sentry setup, docs/SENTRY.md)");
         println!("  --validator              Enable validator mode to participate in BFT consensus and propose blocks");
         println!("  --key-file <FILE>        Path to 32-byte hex private key file for validator");
         println!("  --key <HEX>              Validator hex private key via command line");
@@ -338,7 +354,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if args.iter().any(|a| a == "--version" || a == "-v") {
-        println!("vera_node 1.0.0 (commit testnet-1, target x86_64-unknown-linux-gnu)");
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "vera_node {}", vera_blockchain::NODE_VERSION);
         return Ok(());
     }
 
@@ -346,6 +363,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut genesis_path = "testnet-genesis.json".to_string();
     let mut port = 8545u16;
     let mut is_validator = false;
+    let mut private_peering = false;
     let mut key_hex: Option<String> = None;
     let mut key_file: Option<String> = None;
 
@@ -390,6 +408,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 external_addr = Some(args[i + 1].parse().map_err(|e| format!("invalid --external-addr '{}': {}", args[i + 1], e))?);
                 i += 2;
             }
+            "--private-peering" => {
+                private_peering = true;
+                i += 1;
+            }
             "--validator" => {
                 is_validator = true;
                 i += 1;
@@ -402,10 +424,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 key_file = Some(args[i + 1].clone());
                 i += 2;
             }
-            _ => {
+            other => {
+                // Not fatal, so an upgrade never stops a node over an old unit file, but never
+                // silent: a mistyped --private-peering would leave the node announcing itself.
+                eprintln!("⚠️ Unknown option or missing value, ignored: {}", other);
                 i += 1;
             }
         }
+    }
+    if private_peering && seed_peers_str.is_empty() {
+        return Err("--private-peering needs --seed-peers: without them the node has nobody to connect to".into());
     }
 
     println!("=======================================================");
@@ -489,6 +517,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     p2p_service.tx_event_tx = Some(gossip_tx_tx);
     p2p_service.genesis = genesis.build_genesis_state()?.1.hash();
     let gossip_tx_bytes = Arc::clone(&p2p_service.tx_queue_bytes);
+    if private_peering {
+        peer_manager.lock().await.private_peering = true;
+        println!("🛡️ Private peering: this node's address is not announced; it connects only to its seed peers");
+    }
     let p2p_service = Arc::new(p2p_service);
     let p2p_addr: std::net::SocketAddr = format!("{}:{}", p2p_bind, p2p_port).parse()?;
 

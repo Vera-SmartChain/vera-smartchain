@@ -1996,7 +1996,16 @@ impl RpcHandler {
                         },
                     }
                 };
-                let opts = req.params.as_array().and_then(|a| a.get(0)).cloned().unwrap_or(serde_json::Value::Null);
+                let filters = req.method == "vera_getPenalties";
+                let params = match crate::penalty_log::parse_query_params(&req.params, filters) {
+                    Ok(p) => p,
+                    Err(why) => return RpcResponse {
+                        jsonrpc: "2.0".to_string(),
+                        result: None,
+                        error: Some(RpcError { code: -32602, message: why.to_string(), data: None }),
+                        id: req.id.clone(),
+                    },
+                };
                 match req.method.as_str() {
                     "vera_getPenaltyLogCheckpoint" => Ok(serde_json::json!({
                         "rollingHash": format!("0x{}", hex::encode(checkpoint.0)),
@@ -2019,20 +2028,7 @@ impl RpcHandler {
                         }))
                     }
                     _ => {
-                        let address = match opts.get("address").and_then(|v| v.as_str()) {
-                            None => None,
-                            Some(a) => match hex::decode(a.trim_start_matches("0x")) {
-                                Ok(b) if b.len() == 32 => { let mut x = [0u8; 32]; x.copy_from_slice(&b); Some(x) }
-                                _ => return RpcResponse {
-                                    jsonrpc: "2.0".to_string(),
-                                    result: None,
-                                    error: Some(RpcError { code: -32602, message: "address must be 32 bytes of hex".to_string(), data: None }),
-                                    id: req.id.clone(),
-                                },
-                            },
-                        };
-                        let from_height = opts.get("fromHeight").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let limit = opts.get("limit").and_then(|v| v.as_u64()).unwrap_or(crate::penalty_log::MAX_QUERY_EVENTS as u64) as usize;
+                        let crate::penalty_log::QueryParams { address, from_height, limit } = params;
                         run_scan(1, move || Ok(crate::penalty_log::query(&dir, address.as_ref(), from_height, limit))).await.map_err(|e| e.message).map(|(events, more)| {
                             let next = if more { events.last().and_then(|e| e["height"].as_u64()).map(|h| h + 1) } else { None };
                             serde_json::json!({
@@ -2050,14 +2046,14 @@ impl RpcHandler {
                 }
             }
 
+            // Counts by type only: the RPC may sit behind a proxy, so it cannot tell a local
+            // caller from a public one. Details are in the file on the node's server.
             "vera_getSecurityIncidents" => {
-                let limit = req.params.as_array()
-                    .and_then(|arr| arr.get(0))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(20) as usize;
                 let n = node.read().await;
-                let incidents: Vec<SecurityIncident> = n.security_incidents.iter().take(limit).cloned().collect();
-                Ok(serde_json::to_value(incidents).unwrap())
+                Ok(serde_json::json!({
+                    "total": n.security_incidents.len(),
+                    "byType": n.security_incident_counts(),
+                }))
             }
 
             _ => {

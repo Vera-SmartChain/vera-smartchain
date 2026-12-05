@@ -273,13 +273,12 @@ impl PenaltyLog {
     }
 
     /// Tells the log a block was applied (with or without events), so a later start can tell
-    /// whether blocks went by without it.
+    /// whether blocks went by without it. Saved for every block: a position saved less often
+    /// would turn the quiet blocks before any restart into a false gap.
     pub fn observe(&mut self, height: u64) {
         if height > self.tip {
             self.tip = height;
-            if height % 256 == 0 {
-                self.write_meta();
-            }
+            self.write_meta();
         }
     }
 
@@ -472,6 +471,48 @@ pub fn query(dir: &Path, address: Option<&Address>, from_height: u64, limit: usi
     (out, false)
 }
 
+/// Parameters of the penalty history RPC methods.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct QueryParams {
+    pub address: Option<Address>,
+    pub from_height: u64,
+    pub limit: usize,
+}
+
+/// Reads `params` strictly. Anything that cannot be honoured is an error: dropping a filter would
+/// answer with every validator's history, which the caller would read as the one asked for.
+/// `filters` is false for the summary and the checkpoint, which take no address; they still accept
+/// `fromHeight: 0` and `limit: 100`, the defaults the 0.3.7 `vera_cli` sends with every request.
+pub fn parse_query_params(params: &Value, filters: bool) -> Result<QueryParams, &'static str> {
+    let mut out = QueryParams { address: None, from_height: 0, limit: MAX_QUERY_EVENTS };
+    let options = match params {
+        Value::Null => return Ok(out),
+        Value::Array(list) => match list.as_slice() {
+            [] => return Ok(out),
+            [Value::Object(options)] => options,
+            _ => return Err("params must be [] or one object: [{address, fromHeight, limit}]"),
+        },
+        _ => return Err("params must be [] or one object: [{address, fromHeight, limit}]"),
+    };
+    for (key, value) in options {
+        match key.as_str() {
+            "address" if filters => {
+                let text = value.as_str().ok_or("address must be 32 bytes of hex")?;
+                let bytes = hex::decode(text.strip_prefix("0x").unwrap_or(text))
+                    .map_err(|_| "address must be 32 bytes of hex")?;
+                out.address = Some(bytes.try_into().map_err(|_| "address must be 32 bytes of hex")?);
+            }
+            "fromHeight" => out.from_height = value.as_u64().ok_or("fromHeight must be a whole number")?,
+            "limit" => out.limit = value.as_u64().ok_or("limit must be a whole number")? as usize,
+            _ => return Err("unknown parameter for this method"),
+        }
+    }
+    if !filters && (out.from_height != 0 || out.limit != MAX_QUERY_EVENTS) {
+        return Err("this method takes no parameters");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,6 +703,20 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_after_blocks_without_events_is_not_a_gap() {
+        let d = tmpdir("restart");
+        let mut log = PenaltyLog::open(&d, 0).unwrap();
+        // Quiet blocks only, none on a round number; then the process is killed.
+        for height in 1..=300 {
+            log.record(height, [1; 32], 1_796_169_600, &[]).unwrap();
+        }
+        drop(log);
+        let log = PenaltyLog::open(&d, 300).unwrap();
+        assert!(log.complete(), "false gap: {:?}", log.gaps());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_gap_next_to_an_older_one_is_merged() {
         let d = tmpdir("gapmerge");
         let ev = vec![PenaltyEvent { kind: "unjail", address: [1; 32], amount_wei: 0, stake_before: 1, stake_after: 1 }];
@@ -686,5 +741,26 @@ mod tests {
         log.record(2, [2; 32], month_start("2026-11").unwrap() + 5, &ev).unwrap();
         assert_eq!(month_files(&d).len(), 1);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn query_params_never_drop_a_filter() {
+        use serde_json::json;
+        let addr = format!("0x{}", "19".repeat(32));
+        let ok = parse_query_params(&json!([{"address": addr, "fromHeight": 150, "limit": 1}]), true).unwrap();
+        assert_eq!(ok, QueryParams { address: Some([0x19; 32]), from_height: 150, limit: 1 });
+        for empty in [json!(null), json!([]), json!([{}])] {
+            assert_eq!(parse_query_params(&empty, true).unwrap().address, None);
+        }
+        for bad in [json!([{"adress": addr}]), json!([{"address": "zz"}]), json!([{"address": "0x19"}]),
+                    json!([{"address": 5}]), json!([{"address": null}]), json!([{"limit": "1"}]),
+                    json!([{"fromHeight": -1}]), json!([addr]), json!({"address": addr}),
+                    json!([{}, {"address": addr}])] {
+            assert!(parse_query_params(&bad, true).is_err(), "{bad}");
+        }
+        assert!(parse_query_params(&json!([{"fromHeight": 0, "limit": 100}]), false).is_ok());
+        for bad in [json!([{"address": addr}]), json!([{"limit": 1}]), json!([{"fromHeight": 5}])] {
+            assert!(parse_query_params(&bad, false).is_err(), "{bad}");
+        }
     }
 }

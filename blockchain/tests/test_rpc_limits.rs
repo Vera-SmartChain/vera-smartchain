@@ -73,10 +73,15 @@ async fn rejected_payloads_are_not_published_or_kept_whole() {
     let tx = vera_blockchain::transaction::Transaction::new(&"x".repeat(200_000), &key, 0, None, 0, 30_000, 1, vec![]);
     call(&node, "vera_sendRawTransaction", json!([hex::encode(tx.to_bytes())])).await;
 
-    let shown = call(&node, "vera_getSecurityIncidents", json!([100])).await.result.unwrap().to_string();
-    assert!(shown.contains("CROSS_CHAIN_REPLAY_ATTEMPT"));
-    assert!(!shown.contains(&secret[..16]), "the incident log shows rejected content: {shown:.600}");
-    assert!(shown.len() < 20_000, "incident answer has {} bytes", shown.len());
+    // the RPC gives counts by type and nothing of the records themselves
+    let public = call(&node, "vera_getSecurityIncidents", json!([100])).await.result.unwrap();
+    let mut fields: Vec<&String> = public.as_object().unwrap().keys().collect();
+    fields.sort();
+    assert_eq!(fields, ["byType", "total"]);
+    assert!(public["byType"]["CROSS_CHAIN_REPLAY_ATTEMPT"].as_u64().unwrap() >= 1, "{public}");
+    let counted: u64 = public["byType"].as_object().unwrap().values().map(|v| v.as_u64().unwrap()).sum();
+    assert_eq!(public["total"].as_u64().unwrap(), counted);
+    assert!(public["byType"].as_object().unwrap().values().all(|v| v.is_u64()));
     drop(node);
     let saved = std::fs::read_to_string(dir.join("security_incidents.json")).unwrap();
     assert!(!saved.contains(&secret[..16]) && saved.len() < 20_000, "saved log: {} bytes", saved.len());
