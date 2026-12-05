@@ -119,6 +119,8 @@ pub struct ForkHeights {
     pub open_timing: crate::open_staking::OpenTiming,
     /// `hash256(chain_id)`, for VIP-004 evidence signatures.
     pub chain_id_hash: [u8; 32],
+    /// Execution hardening (see `crate::hardening`). None = never active.
+    pub hardening: Option<u64>,
 }
 
 impl ForkHeights {
@@ -146,6 +148,7 @@ pub fn is_reserved_state_key(a: &Address) -> bool {
 }
 
 pub fn apply_next_block_activations(csmt: &mut CSMT, height: u64, timestamp: u64, forks: &ForkHeights) {
+    crate::hardening::activate_if_due(csmt, height, forks.hardening, forks.chain_id_hash);
     crate::registry::activate_if_due(csmt, height, forks.registry);
     crate::governance::activate_if_due(csmt, height, timestamp, forks.governance, forks.gov_config());
     crate::open_staking::activate_if_due(csmt, height, forks.open_entry, forks.open_config());
@@ -215,6 +218,8 @@ impl StateTransitionEngine {
     /// The per-block system steps that run after unbonding maturation and before the
     /// transactions. Shared by block execution and strict validation.
     fn apply_block_systems(csmt: &mut CSMT, block: &Block, forks: &ForkHeights) -> Result<(), String> {
+        crate::hardening::activate_if_due(csmt, block.header.height, forks.hardening, forks.chain_id_hash);
+
         // 2b. VIP-004: activation, then queued stake enters within the churn limit
         crate::open_staking::process_block(csmt, block.header.height, block.header.timestamp, forks.open_entry, forks.open_config())?;
 
@@ -301,9 +306,18 @@ impl StateTransitionEngine {
         verify_signature_cached(tx)?;
 
         // 2. Protection against Cross-Chain Replay
-        if !tx.chain_id.starts_with("vera-") {
+        let foreign = match crate::hardening::chain_id_hash(csmt) {
+            // This chain and no other. A wallet signs the numeric id, which the signature
+            // check read from the label; a native transaction signs the label itself.
+            Some(own) => match tx.raw_evm {
+                Some(_) => crate::transaction::signed_evm_chain_id(&tx.chain_id) != evm_chain_id,
+                None => crate::chain_hash::hash256(tx.chain_id.as_bytes()) != own,
+            },
+            None => !tx.chain_id.starts_with("vera-"),
+        };
+        if foreign {
             return Err(format!(
-                "Transaction Rejected: Cross-Chain Replay detected. chain_id '{}' does not belong to VERA network",
+                "Transaction Rejected: Cross-Chain Replay detected. chain_id '{}' does not belong to this network",
                 tx.chain_id
             ));
         }
@@ -311,6 +325,10 @@ impl StateTransitionEngine {
         // 2b. A reserved state key holds a record, never an account (see is_reserved_state_key).
         if tx.to.map_or(false, |to| is_reserved_state_key(&to)) {
             return Err("Transactions to a reserved state key are refused".to_string());
+        }
+
+        if tx.gas_limit > crate::hardening::MAX_TX_GAS && crate::hardening::is_active(csmt) {
+            return Err(format!("Transaction gas limit {} above the maximum {}", tx.gas_limit, crate::hardening::MAX_TX_GAS));
         }
 
         // 3. Load or initialize sender account
@@ -339,6 +357,12 @@ impl StateTransitionEngine {
                     tx.gas_price, p.min_gas_price_wei
                 ));
             }
+        }
+        if fee_params.is_none() && crate::hardening::is_active(csmt) && tx.gas_price < crate::hardening::FALLBACK_MIN_GAS_PRICE {
+            return Err(format!(
+                "Gas price below the minimum: {} < {}",
+                tx.gas_price, crate::hardening::FALLBACK_MIN_GAS_PRICE
+            ));
         }
         let registry_op = match &fee_params {
             Some(_) if tx.to == Some(crate::registry::REGISTRY_SYSTEM_ADDRESS) => {
@@ -608,10 +632,18 @@ impl StateTransitionEngine {
                     sender_account.balance -= tx.amount;
                 }
             }
-        } else if let Some(parsed) = parse_graph_program(&tx.program) {
+        } else if let Some(parsed) = parse_graph_program(&tx.program)
+            // Calldata a wallet sends is for the contract, whatever it looks like.
+            .filter(|_| tx.raw_evm.is_none() || !crate::hardening::is_active(csmt))
+        {
             // Execution of native VERA Engine v2 smart contract. A graph that breaks the
             // rules fails the transaction without reaching the engine.
             execution_success = parsed.is_ok();
+            // A graph runs no contract code: it must not be a way to push value into one.
+            if crate::hardening::is_active(csmt) {
+                let to_code = tx.to.and_then(|to| csmt.get(&to)).map_or(Ok(false), |b| Account::from_bytes(b).map(|a| a.code_hash != [0u8; 32]))?;
+                execution_success &= !to_code;
+            }
             if let Ok(graph) = &parsed {
                 trace_root = crate::chain_hash::hash256(&canonical_encode(graph));
             }
@@ -630,6 +662,11 @@ impl StateTransitionEngine {
             } else {
                 execution_success = false;
             }
+        } else if crate::hardening::is_active(csmt) && tx.sender[..12] != [0u8; 12] {
+            // The EVM knows accounts by 20 bytes: running it for a native (32-byte) sender
+            // would spend from, and count the nonce of, another account. The transaction
+            // fails, paying its base cost.
+            execution_success = false;
         } else {
             is_evm = true;
             // Execution of Real deterministic EVM Smart Contract (REVM v43) integrated with CSMT
@@ -658,6 +695,9 @@ impl StateTransitionEngine {
                         }
                     }
                 }
+                // Not a failed transaction but an invalid one: nothing was written, and
+                // returning here keeps it out of every block.
+                Err(e) if e == crate::evm::PROTOCOL_RECORD_ERROR => return Err(e),
                 Err(e) => {
                     eprintln!("🛑 [EVM EXECUTION ERROR] tx 0x{}: {}", hex::encode(tx.tx_hash()), e);
                     execution_success = false;
@@ -969,6 +1009,12 @@ impl StateTransitionEngine {
         // 2b-5. VIP-004 entry, VIP-001 activation, VIP-002 reward, VIP-003 governance (one
         // helper for both paths: a divergence between them would split consensus).
         Self::apply_block_systems(csmt, block, &forks)?;
+
+        if crate::hardening::is_active(csmt) {
+            // Refused before anything is executed.
+            let mut gas = crate::hardening::BlockGas::default();
+            block.transactions.iter().try_for_each(|tx| gas.add(tx))?;
+        }
 
         preverify_signatures(&block.transactions);
         let mut receipts = Vec::with_capacity(block.transactions.len());

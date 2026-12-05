@@ -7,7 +7,7 @@ use vera_blockchain::csmt::MerkleProof;
 use vera_blockchain::genesis::GenesisConfig;
 use vera_blockchain::transaction::Transaction;
 use vera_blockchain::validator_application::{
-    is_address_in_allowlist, is_version_newer, parse_validator_status_from_json, read_key_from_file_or_hex,
+    is_address_in_allowlist, is_version_newer, parse_validator_status_from_json, read_key_from_file_or_hex, key_source_label,
     ValidatorApplication,
 };
 use vera_engine_v2::{canonical_encode, normalize, ComputationGraph};
@@ -81,6 +81,9 @@ fn parse_key_and_remaining_args(
         let key = read_key_from_file_or_hex(&args[1])?;
         Ok((key, args[2..].to_vec()))
     } else {
+        if !Path::new(&args[0]).exists() {
+            eprintln!("Warning: a private key typed on the command line stays in the shell history and is visible to other users of this machine. Use --key-file <path>.");
+        }
         let key = read_key_from_file_or_hex(&args[0])?;
         Ok((key, args[1..].to_vec()))
     }
@@ -955,10 +958,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let gov_key = read_key_from_file_or_hex(&gov_key_path)
-                .map_err(|e| format!("Failed to read governance key from '{}': {}", gov_key_path, e))?;
+                .map_err(|e| format!("Failed to read governance key from '{}': {}", key_source_label(&gov_key_path), e))?;
             let gov_pub = gov_key.verifying_key().to_bytes();
             let gov_addr = address_to_hex(&address_from_pubkey(&gov_pub));
-            println!("Using governance key: {} (Address: {})", gov_key_path, gov_addr);
+            println!("Using governance key: {} (Address: {})", key_source_label(&gov_key_path), gov_addr);
 
             let gov_nonce = resolve_nonce(&client, &rpc_url, &gov_key, None).await?;
 
@@ -989,10 +992,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Submitted allow transaction: {}", allow_tx_hash);
 
             let treasury_key = read_key_from_file_or_hex(&treasury_key_path)
-                .map_err(|e| format!("Failed to read treasury key from '{}': {}", treasury_key_path, e))?;
+                .map_err(|e| format!("Failed to read treasury key from '{}': {}", key_source_label(&treasury_key_path), e))?;
             let treasury_pub = treasury_key.verifying_key().to_bytes();
             let treasury_addr = address_to_hex(&address_from_pubkey(&treasury_pub));
-            println!("Using treasury key: {} (Address: {})", treasury_key_path, treasury_addr);
+            println!("Using treasury key: {} (Address: {})", key_source_label(&treasury_key_path), treasury_addr);
 
             let funding_amount: u128 = 33_000_000_000_000_000_000;
             let mut fund_tx_hash: Option<String> = None;

@@ -132,6 +132,14 @@ impl Block {
         Self::merkle_root_of_hashes(&hashes)
     }
 
+    /// `compute_tx_root` from the transaction hashes, in block order.
+    pub fn tx_root_of_hashes(hashes: &[[u8; 32]]) -> [u8; 32] {
+        if hashes.is_empty() {
+            return [0u8; 32];
+        }
+        Self::merkle_root_of_hashes(hashes)
+    }
+
     fn merkle_root_of_hashes(leaves: &[[u8; 32]]) -> [u8; 32] {
         if leaves.is_empty() {
             return [0u8; 32];

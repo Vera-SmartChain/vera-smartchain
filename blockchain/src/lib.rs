@@ -4,7 +4,7 @@
 // ========================================================
 
 /// Node release version, reported by web3_clientVersion, `vera_node` and `vera_cli`.
-pub const NODE_VERSION: &str = "0.3.3-testnet";
+pub const NODE_VERSION: &str = "0.3.4-testnet";
 
 pub mod account;
 pub mod bisection;
@@ -12,6 +12,7 @@ pub mod block;
 pub mod consensus;
 pub mod csmt;
 pub mod genesis;
+pub mod hardening;
 pub mod identity;
 pub mod network;
 pub mod node;
@@ -22,6 +23,7 @@ pub mod governance;
 pub mod open_staking;
 pub mod p2p;
 pub mod rpc;
+pub mod rpc_server;
 pub mod state_transition;
 pub mod storage;
 pub mod tendermint;

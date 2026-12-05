@@ -22,6 +22,10 @@ pub struct EvmExecutionOutput {
     pub logs: Vec<crate::account::EvmLog>,
 }
 
+/// Error of a transaction that would reach a protocol record from the EVM. Such a
+/// transaction is invalid: it is refused at admission and no block may contain it.
+pub const PROTOCOL_RECORD_ERROR: &str = "Transaction refused: it accesses a protocol record";
+
 pub struct CsmtDatabase<'a> {
     pub csmt: &'a mut CSMT,
 }
@@ -128,7 +132,16 @@ pub fn execute_evm(
         None => TxKind::Create,
     };
 
-    let effective_gas_price = if is_static { 0 } else { gas_price.max(1_000_000_000) as u128 };
+    // Hardened rules: the sender pays the price it signed, once. The fee is shared out by
+    // the state transition, so what the EVM credits to its block beneficiary is taken back.
+    let hardened = !is_static && crate::hardening::is_active(csmt);
+    let effective_gas_price = if is_static {
+        0
+    } else if hardened {
+        gas_price as u128
+    } else {
+        gas_price.max(1_000_000_000) as u128
+    };
     let effective_nonce = if is_static && nonce == 0 {
         let v_addr = CsmtDatabase::to_vera_addr(&caller);
         csmt.get(&v_addr).and_then(|b| Account::from_bytes(&b).ok()).map(|a| a.nonce).unwrap_or(0)
@@ -186,6 +199,15 @@ pub fn execute_evm(
             }).collect();
 
             if !is_static {
+                // The validator set record lives at a key that has the shape of an EVM
+                // address. Writing back an "account" there would replace the record, and
+                // revm lists every account it loaded, even if only read. Refuse before any
+                // write.
+                let record = CsmtDatabase::to_evm_addr(&crate::account::VALIDATOR_SET_CSMT_KEY);
+                if state.iter().any(|(addr, _)| *addr == record) {
+                    return Err(PROTOCOL_RECORD_ERROR.to_string());
+                }
+
                 // Apply state mutations to CSMT in strictly deterministic order
                 // Sort accounts by address lexicographically for inviolable determinism
                 let mut sorted_accounts: BTreeMap<VeraAddress, _> = BTreeMap::new();
@@ -204,6 +226,13 @@ pub fn execute_evm(
 
                     current.balance = account.info.balance.to::<u128>();
                     current.nonce = account.info.nonce;
+                    // The beneficiary is the default one, the zero address.
+                    if hardened && v_addr == [0u8; 32] {
+                        current.balance = current.balance.saturating_sub((gas_used as u128).saturating_mul(effective_gas_price));
+                        if current.balance == 0 && current.nonce == 0 && account.storage.is_empty() && csmt.get(&v_addr).is_none() {
+                            continue;
+                        }
+                    }
 
                     if let Some(code) = account.info.code {
                         if !code.is_empty() {

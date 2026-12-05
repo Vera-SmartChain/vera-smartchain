@@ -317,7 +317,11 @@ impl TmDriver {
 
     /// Network message (already deduplicated by the P2P layer). `from` is the peer it
     /// came from, so it is not echoed back.
-    pub async fn on_message(&mut self, node: &SharedNode, pm: &SharedPeerManager, msg: P2PPayload, from: Option<std::net::SocketAddr>) {
+    pub async fn on_message(&mut self, node: &SharedNode, pm: &SharedPeerManager, mut msg: P2PPayload, from: Option<std::net::SocketAddr>) {
+        if let P2PPayload::TmProposal(p) = &mut msg {
+            // Not signed and not read: whoever relays a proposal could add it.
+            p.block.transactions.iter_mut().for_each(|t| t.witness = None);
+        }
         let h = match message_height(&msg) {
             Some(h) => h,
             None => return,
@@ -351,6 +355,23 @@ impl TmDriver {
         if let Some(sm) = &self.sm {
             let r = message_round(&msg);
             if r > sm.round() + MAX_ROUND_AHEAD {
+                return;
+            }
+        }
+        if let P2PPayload::TmProposal(p) = &msg {
+            // Before it is relayed, remembered or shown to the engine: see
+            // FullNode::tm_proposal_body_check. Signatures are checked with no lock held.
+            let txs = p.block.transactions.clone();
+            let _ = off_runtime(async move {
+                crate::state_transition::preverify_signatures(&txs);
+                Ok(())
+            }).await;
+            let unsigned_parts = match p.block.transactions.iter().try_for_each(crate::state_transition::verify_signature_cached) {
+                Ok(()) => node.read().await.tm_proposal_body_check(&p.block, Block::compute_tx_root(&p.block.transactions)),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = unsigned_parts {
+                eprintln!("🚫 [TM] Proposal #{} round {} ignored: its body is not what was signed ({}), from {:?}", p.height, p.round, e, from);
                 return;
             }
         }
@@ -395,7 +416,15 @@ impl TmDriver {
                 let t_validate = std::time::Instant::now();
                 // Cheap checks under the lock; the re-execution runs with no lock held, so
                 // RPC admissions are not stalled behind it.
-                let snap = node.read().await.tm_proposal_precheck(&proposal.block, proposal.round);
+                // A block built for this round names its signer (it receives the fees); one
+                // proposed again from an earlier round keeps the original proposer.
+                let again = proposal.valid_round.map_or(false, |vr| vr < proposal.round);
+                let signer = crate::chain_hash::hash256(&proposal.proposer_pubkey);
+                let snap = if again || proposal.block.header.proposer == signer {
+                    node.read().await.tm_proposal_precheck(&proposal.block, proposal.round)
+                } else {
+                    Err("a new block does not name its signer as proposer".to_string())
+                };
                 let result = match snap {
                     Ok(snap) => {
                         let block = proposal.block.clone();
@@ -447,6 +476,16 @@ impl TmDriver {
             Ok(h) => h,
             Err(_) => return,
         };
+        // Before the mempool is searched or a pending compact proposal replaced: only a
+        // faithful copy of what an active validator signed.
+        let accepted = {
+            let n = node.read().await;
+            n.validator_set.active_validators().iter().any(|v| v.public_key == p.proposer_pubkey)
+                && n.tm_proposal_body_check(&p.block, Block::tx_root_of_hashes(&hashes)).is_ok()
+        };
+        if !accepted {
+            return;
+        }
         let found = node.read().await.mempool_lookup(&hashes);
         let missing: Vec<[u8; 32]> = hashes.iter().zip(&found).filter(|(_, t)| t.is_none()).map(|(h, _)| *h).collect();
         if missing.is_empty() {

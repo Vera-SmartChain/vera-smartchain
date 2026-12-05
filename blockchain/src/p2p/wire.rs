@@ -13,8 +13,15 @@ pub const P2P_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum timeout for transmitting a full frame (10 seconds) against dead/stalled peers
 pub const P2P_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Largest first message of a connection (a signed handshake is well under 1 KiB).
+pub const MAX_HANDSHAKE_FRAME_SIZE: usize = 4 * 1024;
+
 /// Reads a binary frame from stream with timeout protection and size limit
 pub async fn read_raw_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u8, Vec<u8>), String> {
+    read_raw_frame_up_to(reader, MAX_P2P_FRAME_SIZE).await
+}
+
+async fn read_raw_frame_up_to<R: AsyncRead + Unpin>(reader: &mut R, max: usize) -> Result<(u8, Vec<u8>), String> {
     let read_future = async {
         let mut len_buf = [0u8; 4];
         reader.read_exact(&mut len_buf).await
@@ -25,10 +32,10 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u8,
         if frame_len == 0 {
             return Err("Empty P2P frame received".to_string());
         }
-        if frame_len > MAX_P2P_FRAME_SIZE {
+        if frame_len > max {
             return Err(format!(
                 "P2P frame size exceeds maximum allowed limit: {} > {} bytes",
-                frame_len, MAX_P2P_FRAME_SIZE
+                frame_len, max
             ));
         }
 
@@ -129,6 +136,12 @@ pub async fn recv_p2p_message<R: AsyncRead + Unpin>(
         println!("⏱️ [P2P] decode {} {} KB in {:.1} ms", message.type_name(), payload.len() / 1024, t_dec.elapsed().as_secs_f64() * 1000.0);
     }
     Ok(message)
+}
+
+/// Reads the message that identifies a peer, before it is trusted with large frames.
+pub async fn recv_handshake_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<P2PPayload, String> {
+    let (_msg_type, payload) = read_raw_frame_up_to(reader, MAX_HANDSHAKE_FRAME_SIZE).await?;
+    serde_json::from_slice(&payload).map_err(|e| format!("Failed to deserialize P2P payload: {}", e))
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tiny_keccak::{Hasher, Keccak};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 
 use crate::account::{Account, Address, address_from_hex};
@@ -424,12 +424,6 @@ pub fn parse_and_recover_evm_tx(raw: &[u8], expected_chain_id: u64) -> Result<Re
 }
 
 
-/// First 64 characters of a rejected payload, for the incident record. The payload is any
-/// text a client sent, so it is cut by characters, not bytes.
-fn incident_excerpt(payload: &str) -> String {
-    format!("0x{}", payload.chars().take(64).collect::<String>())
-}
-
 /// Limits for requests that read many block files. One such request must not stall the node.
 const SCAN_BUDGET: Duration = Duration::from_secs(3);
 const MAX_LOG_RESULTS: usize = 10_000;
@@ -465,6 +459,47 @@ where
     })
     .await
     .map_err(|e| RpcError { code: -32603, message: format!("block query failed: {}", e), data: None })?
+}
+
+/// Most gas an `eth_call` / `eth_estimateGas` may use; larger requests are lowered to it.
+/// The costliest operations measured (ecrecover, modexp) take under a second at this value.
+pub const RPC_GAS_CAP: u64 = 10_000_000;
+/// Simulations running at once, and how long a request waits for a free place.
+static EVM_SIMULATIONS: Semaphore = Semaphore::const_new(2);
+const EVM_SIMULATION_WAIT: Duration = Duration::from_secs(3);
+
+/// A place to run one simulation. Take it before copying the state, so that requests
+/// waiting for their turn hold no copy.
+async fn simulation_place() -> Result<SemaphorePermit<'static>, RpcError> {
+    tokio::time::timeout(EVM_SIMULATION_WAIT, EVM_SIMULATIONS.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| limit_error("node is busy with other contract calls: retry shortly".to_string()))
+}
+
+/// Runs a read-only EVM call on a state copy, on a blocking thread and with no node lock
+/// held, so that a long call cannot delay consensus or other requests.
+#[allow(clippy::too_many_arguments)]
+async fn simulate_evm(
+    place: SemaphorePermit<'static>,
+    mut state: crate::csmt::CSMT,
+    from: Address,
+    to: Option<Address>,
+    value: u128,
+    data: Vec<u8>,
+    gas_limit: u64,
+    block_height: u64,
+    block_timestamp: u64,
+    chain_id: u64,
+) -> Result<crate::evm::EvmExecutionOutput, String> {
+    let gas_limit = gas_limit.min(RPC_GAS_CAP);
+    tokio::task::spawn_blocking(move || {
+        let _place = place; // held until the call ends, even if the client goes away
+        crate::evm::execute_evm(&mut state, from, to, value, data, gas_limit, 1_000_000_000, 0, block_height, block_timestamp, chain_id, true)
+    })
+    .await
+    .map_err(|e| format!("contract call failed: {}", e))?
 }
 
 pub struct RpcHandler;
@@ -654,10 +689,9 @@ impl RpcHandler {
 
                 let is_deploy = to.is_none();
                 let n = node.read().await;
-                let mut sim_csmt = n.csmt.clone();
 
                 let target_has_code = if let Some(target_addr) = to {
-                    sim_csmt.get(&target_addr)
+                    n.csmt.get(&target_addr)
                         .and_then(|b| Account::from_bytes(&b).ok())
                         .map(|a| a.code_hash != [0u8; 32])
                         .unwrap_or(false)
@@ -667,9 +701,17 @@ impl RpcHandler {
 
                 let should_simulate = is_deploy || !data.is_empty() || target_has_code;
 
+                drop(n);
+
                 if should_simulate {
-                    let height = n.height;
-                    let evm_chain_id = n.evm_chain_id;
+                    let place = match simulation_place().await {
+                        Ok(place) => place,
+                        Err(e) => return RpcResponse { jsonrpc: "2.0".to_string(), id: req.id, result: None, error: Some(e) },
+                    };
+                    let (mut sim_csmt, height, evm_chain_id) = {
+                        let n = node.read().await;
+                        (n.csmt.clone(), n.height, n.evm_chain_id)
+                    };
                     let timestamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -686,20 +728,7 @@ impl RpcHandler {
                         sim_csmt.insert(from, fund_acc.to_bytes());
                     }
 
-                    match crate::evm::execute_evm(
-                        &mut sim_csmt,
-                        from,
-                        to,
-                        value,
-                        data.clone(),
-                        gas_limit.max(500_000),
-                        1_000_000_000,
-                        0,
-                        height,
-                        timestamp,
-                        evm_chain_id,
-                        true,
-                    ) {
+                    match simulate_evm(place, sim_csmt, from, to, value, data, gas_limit.max(500_000), height, timestamp, evm_chain_id).await {
                         Ok(res) => {
                             if res.success {
                                 let min_gas = if is_deploy { 65_000 } else { 21_000 };
@@ -814,29 +843,20 @@ impl RpcHandler {
                 let value = u128::from_str_radix(value_str.strip_prefix("0x").unwrap_or(value_str), 16).unwrap_or(0);
                 let gas_limit = u64::from_str_radix(gas_str.strip_prefix("0x").unwrap_or(gas_str), 16).unwrap_or(1_000_000);
 
-                let n = node.read().await;
-                let mut sim_csmt = n.csmt.clone();
-                let height = n.height;
-                let evm_chain_id = n.evm_chain_id;
+                let place = match simulation_place().await {
+                    Ok(place) => place,
+                    Err(e) => return RpcResponse { jsonrpc: "2.0".to_string(), id: req.id, result: None, error: Some(e) },
+                };
+                let (sim_csmt, height, evm_chain_id) = {
+                    let n = node.read().await;
+                    (n.csmt.clone(), n.height, n.evm_chain_id)
+                };
                 let timestamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
 
-                match crate::evm::execute_evm(
-                    &mut sim_csmt,
-                    from,
-                    to,
-                    value,
-                    data,
-                    gas_limit,
-                    1_000_000_000,
-                    0,
-                    height,
-                    timestamp,
-                    evm_chain_id,
-                    true, // is_static: true
-                ) {
+                match simulate_evm(place, sim_csmt, from, to, value, data, gas_limit, height, timestamp, evm_chain_id).await {
                     Ok(res) => {
                         if res.success {
                             Ok(serde_json::to_value(format!("0x{}", hex::encode(res.output))).unwrap())
@@ -1114,7 +1134,14 @@ impl RpcHandler {
 
                     let (expected_chain_id, node_chain_id) = {
                         let n = node.read().await;
-                        (n.evm_chain_id, n.chain_id.clone())
+                        // The label must say which numeric id was signed (see
+                        // `signed_evm_chain_id`): the chain's name only stands for the testnet's.
+                        let label = if crate::transaction::signed_evm_chain_id(&n.chain_id) == n.evm_chain_id {
+                            n.chain_id.clone()
+                        } else {
+                            n.evm_chain_id.to_string()
+                        };
+                        (n.evm_chain_id, label)
                     };
 
                     // 1. Strict ECDSA Cryptographic Validation (ecrecover) and Cross-Chain Anti-Replay
@@ -1134,7 +1161,7 @@ impl RpcHandler {
                                 vector: format!("ECDSA validation/recovery failure or cross-chain replay: {}", e),
                                 target: "/rpc (eth_sendRawTransaction)".to_string(),
                                 expected_hash: "VALID_EIP155_OR_EIP1559_TX".to_string(),
-                                detected_hash: incident_excerpt(clean),
+                                detected_hash: crate::node::payload_fingerprint(clean),
                                 action_taken: "TX_DROPPED_QUARANTINED".to_string(),
                                 status: "BLOCKED_AND_AUDITED".to_string(),
                                 mitigation_notes: "EVM transaction proactively rejected against replay or corrupted signature.".to_string(),
@@ -1164,8 +1191,7 @@ impl RpcHandler {
                         raw_evm: Some(raw_bytes),
                     };
 
-                    let mut n = node.write().await;
-                    match n.submit_transaction(tx) {
+                    match crate::node::FullNode::submit_shared(node, tx).await {
                         Ok(_) => Ok(serde_json::to_value(tx_hash).unwrap()),
                         Err(e) => Err(e),
                     }
@@ -1401,7 +1427,11 @@ impl RpcHandler {
                         if started.elapsed() > SCAN_BUDGET {
                             return Err(limit_error("query takes too long: use a smaller block range".to_string()));
                         }
+                        if storage.known_without_events(h) {
+                            continue;
+                        }
                         if let Ok(Some(block)) = storage.load_block(h) {
+                            storage.note_events(&block);
                             let b_hash = format!("0x{}", hex::encode(block.hash()));
                             for (tx_idx, receipt) in block.receipts.iter().enumerate() {
                                 let tx_hash = block.transactions.get(tx_idx).map(|t| format!("0x{}", hex::encode(t.tx_hash()))).unwrap_or_default();
@@ -1857,8 +1887,7 @@ impl RpcHandler {
                 match hex::decode(clean) {
                     Ok(bytes) => match Transaction::from_bytes(&bytes) {
                         Ok(tx) => {
-                            let mut n = node.write().await;
-                            match n.submit_transaction(tx) {
+                            match crate::node::FullNode::submit_shared(node, tx).await {
                                 Ok(h) => Ok(serde_json::to_value(format!("0x{}", hex::encode(h))).unwrap()),
                                 Err(e) => Err(e),
                             }
@@ -1874,10 +1903,10 @@ impl RpcHandler {
                                 timestamp: now_ts,
                                 date_time: crate::node::format_utc_timestamp(now_ts),
                                 threat_type: "MALFORMED_TRANSACTION_PAYLOAD".to_string(),
-                                vector: format!("Deserialization failure in raw transaction: {}", e),
+                                vector: "Deserialization failure in raw transaction".to_string(),
                                 target: "/rpc (vera_sendRawTransaction)".to_string(),
                                 expected_hash: "CANONICAL_SERIALIZED_TX".to_string(),
-                                detected_hash: incident_excerpt(clean),
+                                detected_hash: crate::node::payload_fingerprint(clean),
                                 action_taken: "PAYLOAD_DROPPED_QUARANTINED".to_string(),
                                 status: "BLOCKED_AND_AUDITED".to_string(),
                                 mitigation_notes: "Corrupted or malicious payload injection attempt blocked at RPC gateway.".to_string(),
@@ -1896,10 +1925,10 @@ impl RpcHandler {
                             timestamp: now_ts,
                             date_time: crate::node::format_utc_timestamp(now_ts),
                             threat_type: "INVALID_RPC_HEX_PAYLOAD".to_string(),
-                            vector: format!("Malformed hexadecimal encoding: {}", e),
+                            vector: "Malformed hexadecimal encoding".to_string(),
                             target: "/rpc (vera_sendRawTransaction)".to_string(),
                             expected_hash: "HEX_ENCODED_BYTES".to_string(),
-                            detected_hash: incident_excerpt(clean),
+                            detected_hash: crate::node::payload_fingerprint(clean),
                             action_taken: "BAD_REQUEST_BLOCKED".to_string(),
                             status: "BLOCKED_AND_AUDITED".to_string(),
                             mitigation_notes: "Invalid hexadecimal input intercepted and discarded by RPC layer.".to_string(),

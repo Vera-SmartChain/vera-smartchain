@@ -163,22 +163,27 @@ impl ValidatorApplication {
 }
 
 pub fn read_key_from_file_or_hex(input: &str) -> Result<SigningKey, Box<dyn std::error::Error>> {
-    let raw = if Path::new(input).exists() {
-        std::fs::read_to_string(input)?
+    if Path::new(input).exists() {
+        let raw = std::fs::read_to_string(input).map_err(|e| format!("cannot read the key file: {}", e))?;
+        Ok(key_from_hex(&raw)?)
     } else {
-        input.to_string()
-    };
-    let clean = raw.trim().trim_start_matches("0x");
-    let bytes = hex::decode(clean)?;
-    if bytes.len() != 32 {
-        return Err(format!(
-            "Private key must be 32 bytes (64 hex characters), received {} bytes",
-            bytes.len()
-        ).into());
+        Ok(key_from_hex(input).map_err(|e| format!("not an existing key file, and {}", e))?)
     }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
+}
+
+/// A key written as hex. The errors never quote any part of the input.
+pub fn key_from_hex(text: &str) -> Result<SigningKey, String> {
+    let clean = text.trim().trim_start_matches("0x");
+    let bytes = hex::decode(clean).map_err(|_| "Private key must be 32 bytes (64 hex characters): invalid hex".to_string())?;
+    let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+        format!("Private key must be 32 bytes (64 hex characters), received {} bytes", bytes.len())
+    })?;
     Ok(SigningKey::from_bytes(&arr))
+}
+
+/// What may be printed about where a key came from: the file's path, never a key.
+pub fn key_source_label(input: &str) -> &str {
+    if Path::new(input).exists() && key_from_hex(input).is_err() { input } else { "(not a key file path: not shown)" }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

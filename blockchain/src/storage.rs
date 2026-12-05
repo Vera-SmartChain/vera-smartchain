@@ -23,6 +23,9 @@ pub struct PersistentStorage {
     pub blocks_dir: PathBuf,
     pub state_dir: PathBuf,
     pub mempool_dir: PathBuf,
+    /// Heights whose block is known to carry no events (shared by all clones), so event
+    /// queries need not read them. Filled as blocks are saved or read; not persisted.
+    without_events: std::sync::Arc<std::sync::RwLock<std::collections::HashSet<u64>>>,
 }
 
 impl PersistentStorage {
@@ -41,6 +44,7 @@ impl PersistentStorage {
             blocks_dir,
             state_dir,
             mempool_dir,
+            without_events: Default::default(),
         })
     }
 
@@ -63,7 +67,9 @@ impl PersistentStorage {
         let block_filename = format!("{:012}.blk", block.header.height);
         let block_path = self.blocks_dir.join(block_filename);
         let block_bytes = block.to_bytes();
+        self.without_events.write().unwrap_or_else(|e| e.into_inner()).remove(&block.header.height);
         Self::atomic_write(&block_path, &block_bytes)?;
+        self.note_events(block);
 
         // Update highest height pointer
         let latest_path = self.blocks_dir.join("latest_height.txt");
@@ -75,6 +81,20 @@ impl PersistentStorage {
         Self::atomic_write(&hash_path, block.header.height.to_string().as_bytes())?;
 
         Ok(())
+    }
+
+    pub fn known_without_events(&self, height: u64) -> bool {
+        self.without_events.read().unwrap_or_else(|e| e.into_inner()).contains(&height)
+    }
+
+    /// Records whether the stored block at this height carries events.
+    pub fn note_events(&self, block: &Block) {
+        let mut set = self.without_events.write().unwrap_or_else(|e| e.into_inner());
+        if block.receipts.iter().all(|r| r.logs.is_empty()) {
+            set.insert(block.header.height);
+        } else {
+            set.remove(&block.header.height);
+        }
     }
 
     /// Height of the block saved under `hash`, from the `<hash>.hash` file `save_block` writes.

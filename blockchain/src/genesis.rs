@@ -69,11 +69,21 @@ pub struct GenesisConfig {
     /// `builtin_open_entry_activation`.
     #[serde(default)]
     pub open_entry_activation_height: Option<u64>,
+    /// First height of the execution hardening rules (devnets). Public networks take it
+    /// from `builtin_hardening_activation` instead.
+    #[serde(default)]
+    pub hardening_activation_height: Option<u64>,
     /// Devnet only: shorter VIP-004 unbonding and churn windows for tests. Ignored outside
     /// `is_test_chain`.
     #[serde(default)]
     pub open_entry_timing: Option<crate::open_staking::OpenTiming>,
 }
+
+/// Hash of block #0 of the public testnet (computed from `testnet-genesis.json`).
+pub const PUBLIC_TESTNET_GENESIS_HASH: [u8; 32] = [
+    0xf9, 0xe7, 0x40, 0xcb, 0xcd, 0xda, 0xb6, 0x34, 0xa4, 0xb1, 0xd3, 0xe6, 0xb1, 0x16, 0x92, 0xe7,
+    0x6d, 0x4b, 0x30, 0x20, 0x84, 0xa6, 0xd7, 0x22, 0xe5, 0x17, 0xde, 0xa5, 0xe4, 0x0d, 0x4c, 0x24,
+];
 
 /// Tendermint activation height of public networks, fixed per release (a coordinated,
 /// consensus-breaking upgrade). None = not scheduled yet.
@@ -109,6 +119,14 @@ pub fn is_test_chain(chain_id: &str) -> bool {
 /// are approved). Any other chain: never (mainnet entry is open to stake with VIP-004).
 pub fn builtin_key_keeps_allowlist(chain_id: &str) -> bool {
     is_test_chain(chain_id)
+}
+
+/// Activation height of the execution hardening rules on public networks.
+/// None = not scheduled yet.
+pub fn builtin_hardening_activation(chain_id: &str) -> Option<u64> {
+    match chain_id {
+        _ => None,
+    }
 }
 
 /// Activation height of VIP-004 (open validator entry by stake, equivocation slashing,
@@ -186,6 +204,41 @@ impl GenesisConfig {
             open_entry: self.open_entry_activation_height.or_else(|| builtin_open_entry_activation(&self.chain_id)),
             open_timing: if test { self.open_entry_timing.unwrap_or_default() } else { crate::open_staking::OpenTiming::PRODUCTION },
             chain_id_hash: crate::chain_hash::hash256(self.chain_id.as_bytes()),
+            hardening: self.hardening_activation_height.or_else(|| builtin_hardening_activation(&self.chain_id)),
+        }
+    }
+
+    /// Settings that are not part of block #0 come from this file, so for the public
+    /// testnet (recognized by its block #0) the file may not differ from the binary.
+    pub fn check_public_settings(&self, genesis_hash: [u8; 32]) -> Result<(), String> {
+        if genesis_hash != PUBLIC_TESTNET_GENESIS_HASH {
+            return Ok(());
+        }
+        let id = "vera-testnet-1";
+        let heights = [
+            ("tendermint_activation_height", self.tendermint_activation_height, builtin_tendermint_activation(id)),
+            ("exec_v2_activation_height", self.exec_v2_activation_height, builtin_exec_v2_activation(id)),
+            ("registry_activation_height", self.registry_activation_height, builtin_registry_activation(id)),
+            ("rewards_activation_height", self.rewards_activation_height, builtin_rewards_activation(id)),
+            ("governance_activation_height", self.governance_activation_height, builtin_governance_activation(id)),
+            ("open_entry_activation_height", self.open_entry_activation_height, builtin_open_entry_activation(id)),
+            ("hardening_activation_height", self.hardening_activation_height, builtin_hardening_activation(id)),
+        ];
+        let mut wrong: Vec<&str> = heights.iter().filter(|(_, file, builtin)| file.is_some() && file != builtin).map(|(name, ..)| *name).collect();
+        for (name, differs) in [
+            ("chain_id", self.chain_id != id),
+            ("evm_chain_id", self.evm_chain_id != default_evm_chain_id()),
+            ("governance_timing", self.governance_timing.is_some()),
+            ("open_entry_timing", self.open_entry_timing.is_some()),
+        ] {
+            if differs {
+                wrong.push(name);
+            }
+        }
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("This is the public testnet genesis, but the file changes: {}. Use the published testnet-genesis.json.", wrong.join(", ")))
         }
     }
 
@@ -358,6 +411,7 @@ impl GenesisConfig {
             governance_activation_height: None,
             governance_timing: None,
             open_entry_activation_height: None,
+            hardening_activation_height: None,
             open_entry_timing: None,
         };
 
@@ -431,6 +485,7 @@ impl GenesisConfig {
             governance_activation_height: None,
             governance_timing: None,
             open_entry_activation_height: None,
+            hardening_activation_height: None,
             open_entry_timing: None,
         })
     }

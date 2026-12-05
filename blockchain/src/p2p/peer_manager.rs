@@ -8,6 +8,23 @@ use super::messages::*;
 
 pub const MAX_TOTAL_PEERS: usize = 64;
 pub const MAX_PEERS_PER_IP: usize = 4;
+/// Slots of MAX_TOTAL_PEERS only seeds and announced validators may take.
+pub const RESERVED_PEER_SLOTS: usize = 16;
+/// Messages waiting for room in a slow peer's queue (each holds a copy of its message).
+static DELAYED_SENDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(256);
+
+/// Counts a message not sent because a peer's queue was full; says so at most once a minute.
+pub fn note_dropped_message(kind: &str, addr: &SocketAddr) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+    let total = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let last = LAST_LOG.load(Ordering::Relaxed);
+    if now >= last + 60 && LAST_LOG.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        eprintln!("⚠️ [P2P Wire] queue full: {} to {} not sent ({} messages not sent since start)", kind, addr, total);
+    }
+}
 pub const BAN_DURATION_SECS: u64 = 3600; // 1 hour ban in case of attack
 /// A discovered validator is dialed first only by the side with the lower pubkey, so two
 /// validators that find each other do not open crossed connections that evict each
@@ -57,6 +74,8 @@ pub struct PeerManager {
     pub discovered: HashMap<[u8; 32], DiscoveredPeer>,
     /// Our own IP as reported by peers (AddrHint), with the number of reports.
     pub observed_ips: HashMap<IpAddr, u32>,
+    /// The same from unknown peers that connected to us: used only while nothing better exists.
+    pub unverified_ips: HashMap<IpAddr, u32>,
     /// Our P2P listen port, set when the listener starts.
     pub listen_port: u16,
     /// Addresses that turned out to be ourselves (e.g. our own IP listed as a seed):
@@ -76,6 +95,7 @@ impl PeerManager {
             seen_hashes_order: VecDeque::new(),
             discovered: HashMap::new(),
             observed_ips: HashMap::new(),
+            unverified_ips: HashMap::new(),
             listen_port: 0,
             self_addrs: HashSet::new(),
         }
@@ -124,8 +144,17 @@ impl PeerManager {
     }
 
     /// Our public IP as most peers see it (None until a peer has told us).
+    /// Reports from peers we dialed or know outrank any number from strangers.
     pub fn best_observed_ip(&self) -> Option<IpAddr> {
-        self.observed_ips.iter().max_by_key(|(_, n)| **n).map(|(ip, _)| *ip)
+        let reports = if self.observed_ips.is_empty() { &self.unverified_ips } else { &self.observed_ips };
+        reports.iter().max_by_key(|(_, n)| **n).map(|(ip, _)| *ip)
+    }
+
+    pub fn record_observed_ip(&mut self, ip: IpAddr, trusted: bool) {
+        let reports = if trusted { &mut self.observed_ips } else { &mut self.unverified_ips };
+        if reports.len() < 16 || reports.contains_key(&ip) {
+            *reports.entry(ip).or_insert(0) += 1;
+        }
     }
 
     /// Discovered validators we should dial now (see DISCOVERY_DIAL_GRACE_SECS).
@@ -146,8 +175,15 @@ impl PeerManager {
             if Some(*addr) == exclude || handle.info.features & FEATURE_PEER_DISCOVERY == 0 {
                 continue;
             }
-            let _ = handle.tx.try_send(message.clone());
+            if handle.tx.try_send(message.clone()).is_err() {
+                note_dropped_message(message.type_name(), addr);
+            }
         }
+    }
+
+    /// A configured seed or the announced address of a validator.
+    pub fn is_known(&self, ip: &IpAddr) -> bool {
+        self.seed_nodes.iter().any(|a| a.ip() == *ip) || self.discovered.values().any(|d| d.addr.ip() == *ip)
     }
 
     /// Checks if an IP is allowed to connect (not banned and below IP connection limit)
@@ -178,6 +214,14 @@ impl PeerManager {
                 "Global peer limit reached ({})",
                 MAX_TOTAL_PEERS
             ));
+        }
+
+        // Strangers leave room for the seeds and validators.
+        if !self.is_known(&addr.ip()) {
+            let strangers = self.peers.keys().filter(|a| !self.is_known(&a.ip())).count();
+            if strangers >= MAX_TOTAL_PEERS - RESERVED_PEER_SLOTS {
+                return Err(format!("Peer limit for unknown addresses reached ({})", MAX_TOTAL_PEERS - RESERVED_PEER_SLOTS));
+            }
         }
 
         // 5. Check peer limit per IP
@@ -307,7 +351,10 @@ impl PeerManager {
     pub fn send_priority(&self, addr: &SocketAddr, message: P2PPayload) {
         if let Some(h) = self.peers.get(addr) {
             let ch = h.prio_tx.as_ref().unwrap_or(&h.tx);
-            let _ = ch.try_send(message);
+            let kind = message.type_name();
+            if ch.try_send(message).is_err() {
+                note_dropped_message(kind, addr);
+            }
         }
     }
 
@@ -335,9 +382,17 @@ impl PeerManager {
             match tx.try_send(message.clone()) {
                 Ok(_) => {},
                 Err(mpsc::error::TrySendError::Full(_)) => {
+                    let Ok(place) = DELAYED_SENDS.try_acquire() else {
+                        note_dropped_message(message.type_name(), &addr);
+                        continue;
+                    };
                     let msg = message.clone();
                     tokio::spawn(async move {
-                        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), tx.send(msg)).await;
+                        let _place = place;
+                        let kind = msg.type_name();
+                        if !matches!(tokio::time::timeout(std::time::Duration::from_millis(500), tx.send(msg)).await, Ok(Ok(()))) {
+                            note_dropped_message(kind, &addr);
+                        }
                     });
                 },
                 Err(mpsc::error::TrySendError::Closed(_)) => {

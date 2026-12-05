@@ -98,6 +98,49 @@ impl LogBudget {
     }
 }
 
+/// Collapses a line repeated within a window; the repeats are counted and reported once the
+/// window is over. Tracks at most `capacity` different lines (others are simply printed).
+pub struct RepeatFilter {
+    seen: Mutex<std::collections::HashMap<String, (Instant, u64)>>, // first printed, repeats
+    window: Duration,
+    capacity: usize,
+}
+
+impl RepeatFilter {
+    pub fn new(window: Duration, capacity: usize) -> Self {
+        Self { seen: Default::default(), window, capacity }
+    }
+
+    /// `None`: a repeat, do not print. `Some(counts)`: print, after these repeat counts.
+    pub fn admit(&self, key: &str, now: Instant) -> Option<Vec<(String, u64)>> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((first, repeats)) = seen.get_mut(key) {
+            if now.saturating_duration_since(*first) < self.window {
+                *repeats += 1;
+                return None;
+            }
+        }
+        let mut counts = Vec::new();
+        seen.retain(|k, (first, repeats)| {
+            let current = now.saturating_duration_since(*first) < self.window;
+            if !current && *repeats > 0 {
+                counts.push((k.clone(), *repeats));
+            }
+            current
+        });
+        counts.sort();
+        if seen.len() < self.capacity {
+            seen.insert(key.to_string(), (now, 0));
+        }
+        Some(counts)
+    }
+}
+
+fn rpc_repeats() -> &'static RepeatFilter {
+    static REPEATS: std::sync::OnceLock<RepeatFilter> = std::sync::OnceLock::new();
+    REPEATS.get_or_init(|| RepeatFilter::new(RPC_LOG_WINDOW, 256))
+}
+
 fn rpc_budget() -> &'static LogBudget {
     static BUDGET: std::sync::OnceLock<LogBudget> = std::sync::OnceLock::new();
     BUDGET.get_or_init(|| LogBudget::new(RPC_LOG_LINES_PER_WINDOW, RPC_LOG_WINDOW))
@@ -122,6 +165,14 @@ pub fn rpc_line(method: &str, detail: &str, client: &str, took: Duration, error:
 /// Prints the line for a refused or slow call, within the log budget.
 pub fn log_rpc(method: &str, detail: &str, client: &str, took: Duration, error: Option<(i32, &str)>) {
     if let Some(line) = rpc_line(method, detail, client, took, error) {
+        // The same client getting the same answer from the same method is one line a minute.
+        let key = format!("client={} method={} code={}", client, clean(method, 64), error.map_or(0, |e| e.0));
+        let Some(repeats) = rpc_repeats().admit(&key, Instant::now()) else { return };
+        for (what, n) in repeats {
+            if rpc_budget().admit(Instant::now()).is_some() {
+                eprintln!("⚠️ [RPC] repeated {} more times: {}", n, what);
+            }
+        }
         if let Some(suppressed) = rpc_budget().admit(Instant::now()) {
             if suppressed > 0 {
                 eprintln!("⚠️ [RPC] {} more refused or slow calls were not logged (limit {} per minute)", suppressed, RPC_LOG_LINES_PER_WINDOW);

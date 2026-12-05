@@ -132,8 +132,48 @@ pub struct P2PService {
     /// of transactions never blocks the connection reader, so the consensus messages
     /// behind them on the same socket are not delayed).
     pub tx_event_tx: Option<mpsc::Sender<crate::transaction::Transaction>>,
+    /// Bytes of the transactions in that queue; the receiver subtracts `queued_size`.
+    pub tx_queue_bytes: Arc<std::sync::atomic::AtomicUsize>,
     pub local_height: Arc<AtomicU64>,
     pub seed_trackers: Arc<Mutex<std::collections::HashMap<SocketAddr, SeedConnTracker>>>,
+    /// Inbound connections that have not identified themselves yet, by address.
+    pending: Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+}
+
+/// Most memory the transactions waiting for admission may take.
+pub const MAX_QUEUED_TX_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn queued_size(tx: &crate::transaction::Transaction) -> usize {
+    256 + tx.program.len() + tx.raw_evm.as_ref().map_or(0, Vec::len)
+}
+
+/// The receiver of that queue calls this for each transaction it takes out.
+pub fn dequeued(queued_bytes: &std::sync::atomic::AtomicUsize, tx: &crate::transaction::Transaction) {
+    queued_bytes.fetch_sub(queued_size(tx), Ordering::Relaxed);
+}
+
+/// Unidentified inbound connections accepted in total and per address. Seeds and known
+/// validators do not count against the total, so strangers cannot keep them out.
+pub const MAX_PENDING_HANDSHAKES: usize = 32;
+pub const MAX_PENDING_HANDSHAKES_PER_IP: usize = 4;
+
+/// One place in `P2PService::pending`, freed when dropped.
+struct PendingPlace {
+    pending: Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for PendingPlace {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.pending.lock() {
+            if let Some(n) = map.get_mut(&self.ip) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(&self.ip);
+                }
+            }
+        }
+    }
 }
 
 impl P2PService {
@@ -157,8 +197,10 @@ impl P2PService {
             signing_key: key_arc,
             event_tx,
             tx_event_tx: None,
+            tx_queue_bytes: Default::default(),
             local_height,
             seed_trackers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pending: Default::default(),
         };
 
         (service, peer_manager)
@@ -222,17 +264,28 @@ impl P2PService {
     ) -> Result<(), String> {
         let t_conn = std::time::Instant::now();
         // 1. Check admission (banlist and IP limit)
-        {
+        let ip = remote_addr.ip();
+        let known = {
             let mut pm = self.peer_manager.lock().await;
             if let Err(e) = pm.check_admission(&remote_addr) {
                 return Err(format!("Inbound admission rejected for {}: {}", remote_addr, e));
             }
-        }
+            pm.is_known(&ip)
+        };
+        let place = {
+            let mut map = self.pending.lock().map_err(|_| "pending connection table unavailable".to_string())?;
+            let here = map.get(&ip).copied().unwrap_or(0);
+            if here >= MAX_PENDING_HANDSHAKES_PER_IP || (!known && map.values().sum::<usize>() >= MAX_PENDING_HANDSHAKES) {
+                return Ok(()); // dropping the socket closes it; not logged, a flood would fill the disk
+            }
+            *map.entry(ip).or_insert(0) += 1;
+            PendingPlace { pending: Arc::clone(&self.pending), ip }
+        };
 
         // 2. Await authenticated initial Handshake
         let hs_msg = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            recv_p2p_message(&mut socket)
+            recv_handshake_message(&mut socket)
         ).await {
             Err(_) => return Err(format!("Handshake timeout with peer {} after {} ms", remote_addr, t_conn.elapsed().as_millis())),
             Ok(Err(e)) => return Err(format!("Handshake read error with peer {} after {} ms: {}", remote_addr, t_conn.elapsed().as_millis(), e)),
@@ -258,6 +311,8 @@ impl P2PService {
         if remote_handshake.node_pubkey == self.signing_key.verifying_key().to_bytes() {
             return Err(format!("Refusing self-connection from {} (our own node key)", remote_addr));
         }
+
+        drop(place); // identified
 
         // 4. Connection established: create channels and register in PeerManager
         self.spawn_peer_worker(socket, remote_addr, remote_handshake.node_pubkey, remote_handshake.height, false, remote_handshake.features).await
@@ -326,7 +381,7 @@ impl P2PService {
         let t_ack = std::time::Instant::now();
         let ack_msg = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            recv_p2p_message(&mut socket)
+            recv_handshake_message(&mut socket)
         ).await {
             Err(_) => {
                 let ms = t_ack.elapsed().as_millis();
@@ -523,6 +578,7 @@ impl P2PService {
         let pm_ref_read = Arc::clone(&self.peer_manager);
         let event_tx_clone = self.event_tx.clone();
         let tx_event_tx = self.tx_event_tx.clone();
+        let tx_queue_bytes = Arc::clone(&self.tx_queue_bytes);
         let local_height_clone = Arc::clone(&self.local_height);
         let pong_tx = outgoing_tx.clone();
         let last_sent_read = Arc::clone(&last_sent);
@@ -549,10 +605,16 @@ impl P2PService {
                     }
                     res = recv_p2p_message(&mut reader) => {
                         match res {
-                            Ok(payload) => {
+                            Ok(mut payload) => {
+                                // Unsigned data nothing reads: dropped before the message
+                                // gets its identity, so such copies are the same message.
+                                if let P2PPayload::NewTransaction(tx) = &mut payload {
+                                    tx.witness = None;
+                                }
                                 if let Ok(mut guard) = last_received_read.lock() {
                                     *guard = Some(payload.type_name());
                                 }
+                                let gossip_id = payload.gossip_id(); // before taking the lock
                                 let (maybe_event, maybe_pong) = {
                                     let mut pm = pm_ref_read.lock().await;
                                     pm.touch_peer(&remote_addr, None);
@@ -568,15 +630,20 @@ impl P2PService {
                                             (None, None)
                                         }
                                         P2PPayload::NewTransaction(tx) => {
-                                            let hash = tx.tx_hash();
+                                            let hash = gossip_id.unwrap_or_else(|| tx.tx_hash());
                                             if pm.seen_hashes.contains(&hash) {
                                                 (None, None)
                                             } else if let Some(ch) = &tx_event_tx {
                                                 // Full = the node is behind on admissions: drop
                                                 // this copy instead of stalling the socket. It is
                                                 // not marked seen, so a later re-gossip gets in.
-                                                if ch.try_send(tx).is_ok() {
+                                                let size = queued_size(&tx);
+                                                if tx_queue_bytes.fetch_add(size, Ordering::Relaxed) + size <= MAX_QUEUED_TX_BYTES
+                                                    && ch.try_send(tx).is_ok()
+                                                {
                                                     pm.mark_seen(hash);
+                                                } else {
+                                                    tx_queue_bytes.fetch_sub(size, Ordering::Relaxed);
                                                 }
                                                 (None, None)
                                             } else if !pm.mark_seen(hash) {
@@ -586,8 +653,7 @@ impl P2PService {
                                             }
                                         }
                                         P2PPayload::BlockProposal(block) => {
-                                            let hash = block.hash();
-                                            if pm.mark_seen(hash) {
+                                            if gossip_id.map_or(true, |id| pm.mark_seen(id)) {
                                                 (Some(P2PEvent::BlockProposal(block)), None)
                                             } else {
                                                 (None, None)
@@ -600,8 +666,7 @@ impl P2PService {
                                             (Some(P2PEvent::MiniValidatorVote(mvote)), None)
                                         }
                                         P2PPayload::BlockCommit(block) => {
-                                            let hash = block.hash();
-                                            if pm.mark_seen(hash) {
+                                            if gossip_id.map_or(true, |id| pm.mark_seen(id)) {
                                                 (Some(P2PEvent::BlockCommit(block)), None)
                                             } else {
                                                 (None, None)
@@ -613,30 +678,24 @@ impl P2PService {
                                         P2PPayload::SyncResponse(res) => {
                                             (Some(P2PEvent::SyncResponse { peer_addr: remote_addr, res }), None)
                                         }
-                                        // Tendermint messages: dedupe by signature here; the node
-                                        // verifies them and relays the ones it accepts.
+                                        // Tendermint messages: exact repeats are dropped here; the
+                                        // node verifies the others and relays the ones it accepts.
                                         P2PPayload::TmProposal(proposal) => {
-                                            let mut sig_id = [0u8; 32];
-                                            sig_id.copy_from_slice(&proposal.signature[..32]);
-                                            if pm.mark_seen(sig_id) {
+                                            if gossip_id.map_or(true, |id| pm.mark_seen(id)) {
                                                 (Some(P2PEvent::TmProposal { peer_addr: remote_addr, proposal }), None)
                                             } else {
                                                 (None, None)
                                             }
                                         }
                                         P2PPayload::TmVote(vote) => {
-                                            let mut sig_id = [0u8; 32];
-                                            sig_id.copy_from_slice(&vote.signature[..32]);
-                                            if pm.mark_seen(sig_id) {
+                                            if gossip_id.map_or(true, |id| pm.mark_seen(id)) {
                                                 (Some(P2PEvent::TmVote { peer_addr: remote_addr, vote }), None)
                                             } else {
                                                 (None, None)
                                             }
                                         }
                                         P2PPayload::TmCompactProposal(compact) => {
-                                            let mut sig_id = [0u8; 32];
-                                            sig_id.copy_from_slice(&compact.proposal.signature[..32]);
-                                            if pm.mark_seen(sig_id) {
+                                            if gossip_id.map_or(true, |id| pm.mark_seen(id)) {
                                                 (Some(P2PEvent::TmCompactProposal { peer_addr: remote_addr, compact }), None)
                                             } else {
                                                 (None, None)
@@ -657,9 +716,8 @@ impl P2PService {
                                             if !addr_hint_taken {
                                                 addr_hint_taken = true;
                                                 if let Ok(ip) = ip.parse::<std::net::IpAddr>() {
-                                                    if pm.observed_ips.len() < 16 || pm.observed_ips.contains_key(&ip) {
-                                                        *pm.observed_ips.entry(ip).or_insert(0) += 1;
-                                                    }
+                                                    let trusted = is_outbound || pm.is_known(&remote_addr.ip());
+                                                    pm.record_observed_ip(ip, trusted);
                                                 }
                                             }
                                             (None, None)

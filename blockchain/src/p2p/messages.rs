@@ -442,6 +442,31 @@ impl SyncResponse {
         Self { blocks }
     }
 
+    /// The answer to a sync request: consecutive blocks from `from`, as many as `load`
+    /// has, up to `max` blocks and `byte_limit` of frame. A first block above the limit is
+    /// still sent if it fits `hard_limit`. Each block is serialized once to measure it.
+    pub fn collect(load: impl Fn(u64) -> Option<Block>, from: u64, max: u32, byte_limit: usize, hard_limit: usize) -> Self {
+        let size = |v: &P2PPayload| serde_json::to_vec(v).map(|v| v.len()).unwrap_or(usize::MAX / 2);
+        // message type byte + the empty answer
+        let mut frame = 1 + size(&P2PPayload::SyncResponse(SyncResponse { blocks: Vec::new() }));
+        let mut blocks = Vec::new();
+        for i in 0..max.min(MAX_SYNC_BLOCKS_PER_REQUEST) as u64 {
+            let Some(block) = from.checked_add(i).and_then(&load) else { break };
+            let len = serde_json::to_vec(&block).map(|v| v.len()).unwrap_or(usize::MAX / 2);
+            let with = frame + len + usize::from(!blocks.is_empty()); // comma
+            let limit = if blocks.is_empty() { hard_limit } else { byte_limit };
+            if with > limit {
+                if blocks.is_empty() {
+                    eprintln!("❌ [Sync Warning] block #{} exceeds P2P frame limit ({} > {} bytes), cannot be served", block.header.height, with, limit);
+                }
+                break;
+            }
+            frame = with;
+            blocks.push(block);
+        }
+        Self { blocks }
+    }
+
     /// Truncates the block list so that the complete P2PPayload::SyncResponse wire frame fits within max_bytes, always preserving at least 1 block
     pub fn truncate_to_byte_limit(&mut self, max_bytes: usize) {
         if self.blocks.len() <= 1 {
@@ -455,6 +480,37 @@ impl SyncResponse {
                 break;
             }
             self.blocks.pop();
+        }
+    }
+}
+
+/// Sync requests being answered: reading and encoding blocks is the costliest thing a
+/// peer can ask for, so one at a time per peer and few in total. Others are dropped; the
+/// requester asks again.
+#[derive(Clone, Default)]
+pub struct SyncGate(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<std::net::SocketAddr>>>);
+
+pub const MAX_SYNC_ANSWERS_AT_ONCE: usize = 2;
+
+pub struct SyncPlace {
+    gate: SyncGate,
+    peer: std::net::SocketAddr,
+}
+
+impl SyncGate {
+    pub fn enter(&self, peer: std::net::SocketAddr) -> Option<SyncPlace> {
+        let mut busy = self.0.lock().ok()?;
+        if busy.len() >= MAX_SYNC_ANSWERS_AT_ONCE || !busy.insert(peer) {
+            return None;
+        }
+        Some(SyncPlace { gate: self.clone(), peer })
+    }
+}
+
+impl Drop for SyncPlace {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.gate.0.lock() {
+            busy.remove(&self.peer);
         }
     }
 }
@@ -491,6 +547,20 @@ pub enum P2PPayload {
 }
 
 impl P2PPayload {
+    /// Identifies one gossiped message by its whole content, for dropping exact repeats
+    /// before they are verified. A key made of only part of the message (a block header,
+    /// a signature prefix, a tx hash) would let an altered copy that arrives first hide
+    /// the genuine one. None for messages that are not deduplicated this way.
+    pub fn gossip_id(&self) -> Option<[u8; 32]> {
+        match self {
+            P2PPayload::NewTransaction(_) | P2PPayload::BlockProposal(_) | P2PPayload::BlockCommit(_)
+            | P2PPayload::TmProposal(_) | P2PPayload::TmVote(_) | P2PPayload::TmCompactProposal(_) => {
+                serde_json::to_vec(self).ok().map(|bytes| crate::chain_hash::hash256(&bytes))
+            }
+            _ => None,
+        }
+    }
+
     /// Payloads that nodes older than v0.2.5 cannot decode (sending them drops the link).
     pub fn requires_peer_discovery(&self) -> bool {
         matches!(self, P2PPayload::AddrHint { .. } | P2PPayload::PeerAnnounce(_))

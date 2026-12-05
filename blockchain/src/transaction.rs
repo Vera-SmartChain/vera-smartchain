@@ -4,6 +4,12 @@ use crate::account::Address;
 use crate::csmt::MerkleProof;
 use vera_engine_v2::ComputationGraph;
 
+/// The numeric chain id a wallet transaction carrying this label must have been signed
+/// with: the label if numeric, else the testnet's (whose transactions carry its name).
+pub fn signed_evm_chain_id(label: &str) -> u64 {
+    label.parse().unwrap_or(83721)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {
     pub chain_id: String,
@@ -96,7 +102,7 @@ impl Transaction {
 
     pub fn verify_signature(&self) -> Result<(), String> {
         if let Some(ref raw) = self.raw_evm {
-            let chain_id_num: u64 = self.chain_id.parse().unwrap_or(83721);
+            let chain_id_num = signed_evm_chain_id(&self.chain_id);
             let recovered = crate::rpc::parse_and_recover_evm_tx(raw, chain_id_num)?;
             if recovered.from != self.sender {
                 return Err("Sender address does not match recovered ECDSA address".to_string());

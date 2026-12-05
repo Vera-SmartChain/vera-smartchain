@@ -62,6 +62,93 @@ pub struct SecurityIncident {
     pub mitigation_notes: String,
 }
 
+/// Longest text kept in one field of an incident record.
+const MAX_INCIDENT_FIELD_CHARS: usize = 256;
+
+/// Identifies a rejected payload without keeping any of it: clients send arbitrary text,
+/// including secrets pasted by mistake, and the incident log is public.
+/// The hash is salted per process: a repeated payload is recognisable while the node runs,
+/// but a published hash cannot be tested against guesses.
+pub fn payload_fingerprint(payload: &str) -> String {
+    static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let mut salted = SALT.get_or_init(rand::random).to_vec();
+    salted.extend_from_slice(payload.as_bytes());
+    format!("{} bytes, hash 0x{}", payload.len(), hex::encode(&crate::chain_hash::hash256(&salted)[..8]))
+}
+
+fn bound_incident(i: &mut SecurityIncident) {
+    for field in [&mut i.id, &mut i.date_time, &mut i.threat_type, &mut i.vector, &mut i.target, &mut i.expected_hash,
+        &mut i.detected_hash, &mut i.action_taken, &mut i.status, &mut i.mitigation_notes]
+    {
+        if let Some((cut, _)) = field.char_indices().nth(MAX_INCIDENT_FIELD_CHARS) {
+            field.truncate(cut);
+        }
+    }
+}
+
+/// Records written by earlier versions kept the start of the rejected payload. Returns
+/// whether the record changed.
+fn drop_old_payload_excerpts(i: &mut SecurityIncident) -> bool {
+    let from_client = matches!(
+        i.threat_type.as_str(),
+        "INVALID_EVM_SIGNATURE_OR_REPLAY" | "MALFORMED_TRANSACTION_PAYLOAD" | "INVALID_RPC_HEX_PAYLOAD" | "CROSS_CHAIN_REPLAY_ATTEMPT"
+    );
+    let old = from_client && !i.detected_hash.contains(" bytes, hash 0x") && i.detected_hash != "(removed)";
+    if old {
+        i.detected_hash = "(removed)".to_string();
+        i.vector = "Rejected client request".to_string();
+    }
+    old
+}
+
+/// Saves the incident log on its own thread, so that no node lock waits for the disk.
+/// Only the latest version is written; dropping the writer saves what is pending.
+pub struct IncidentWriter {
+    latest: Arc<std::sync::Mutex<Option<Vec<SecurityIncident>>>>,
+    wake: Option<std::sync::mpsc::SyncSender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IncidentWriter {
+    fn start(path: std::path::PathBuf) -> Self {
+        let latest: Arc<std::sync::Mutex<Option<Vec<SecurityIncident>>>> = Default::default();
+        let (wake, woken) = std::sync::mpsc::sync_channel::<()>(1);
+        let slot = latest.clone();
+        let thread = std::thread::spawn(move || {
+            while woken.recv().is_ok() {
+                let pending = slot.lock().ok().and_then(|mut s| s.take());
+                if let Some(list) = pending {
+                    if let Ok(json) = serde_json::to_string_pretty(&list) {
+                        let tmp = path.with_extension("json.tmp");
+                        if std::fs::write(&tmp, json).is_ok() {
+                            let _ = std::fs::rename(&tmp, &path);
+                        }
+                    }
+                }
+            }
+        });
+        Self { latest, wake: Some(wake), thread: Some(thread) }
+    }
+
+    fn save(&self, list: Vec<SecurityIncident>) {
+        if let Ok(mut slot) = self.latest.lock() {
+            *slot = Some(list);
+        }
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(()); // full: the thread is about to look anyway
+        }
+    }
+}
+
+impl Drop for IncidentWriter {
+    fn drop(&mut self) {
+        self.wake = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// A block executed on top of the state whose latest block is `base_hash` (by
 /// `build_proposal` or `validate_proposal`). `apply_block` reuses it for that same block on
 /// that same state instead of executing every transaction again, so a block is executed
@@ -76,6 +163,7 @@ pub struct BuildInputs {
     pub forks: crate::state_transition::ForkHeights,
     pub next_height: u64,
     pub prev_hash: [u8; 32],
+    pub prev_timestamp: u64,
     pub address: Address,
     pub last_committed_signatures: Vec<crate::block::ValidatorCommit>,
     pub last_commit_round: u64,
@@ -120,6 +208,7 @@ pub struct ExecutedBlock {
     pub block_hash: [u8; 32],
     pub csmt: CSMT,
     pub roots: ([u8; 32], [u8; 32], [u8; 32]),
+    pub receipts: Vec<crate::account::ExecutionReceipt>,
 }
 
 pub struct FullNode {
@@ -133,6 +222,10 @@ pub struct FullNode {
     pub address: Address,
     pub height: u64,
     pub latest_block_hash: [u8; 32],
+    /// Timestamp of that block: a proposal is never stamped earlier.
+    pub latest_timestamp: u64,
+    /// Block of the last clock incident recorded (a refused block is retried every second).
+    last_clock_incident: Option<[u8; 32]>,
     pub last_committed_signatures: Vec<crate::block::ValidatorCommit>,
     /// Round of `last_committed_signatures` (the latest block's commit certificate).
     pub last_commit_round: u64,
@@ -166,12 +259,104 @@ pub struct FullNode {
     pub attestation_timestamp: u64,
     pub security_incidents: Vec<SecurityIncident>,
     pub security_log_path: Option<std::path::PathBuf>,
+    pub incident_writer: Option<IncidentWriter>,
     pub peer_count: usize,
 }
 
 /// Shared node state. RwLock: RPC reads and P2P/consensus reads proceed in parallel;
 /// writers (block application, admission) get priority (tokio RwLock is write-preferring).
 pub type SharedNode = Arc<tokio::sync::RwLock<FullNode>>;
+
+/// Most gas a transaction may ask for to be admitted by this node. Local policy only:
+/// blocks are not judged by it. (The costliest work measured takes ~2.5 s at this value.)
+pub const MAX_ADMISSION_GAS: u64 = 30_000_000;
+/// Admission simulations asking for more gas than this run with no node lock held.
+pub const INLINE_SIMULATION_GAS: u64 = 200_000;
+static HEAVY_ADMISSIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const HEAVY_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A sender's account and pending (nonce, tx hash) list: what an admission was checked against.
+type SenderBasis = (Option<Vec<u8>>, Vec<(u64, [u8; 32])>);
+
+/// Splits candidates (ordered by sender and nonce) into those that fit under a block's gas
+/// ceilings and those that wait; after one waits, so do the same sender's later ones.
+fn split_at_gas_ceilings(txs: Vec<Transaction>, capped: bool) -> (Vec<Transaction>, Vec<Transaction>) {
+    if !capped {
+        return (txs, Vec::new());
+    }
+    let mut gas = crate::hardening::BlockGas::default();
+    let mut held: std::collections::HashSet<Address> = Default::default();
+    txs.into_iter().partition(|tx| {
+        let fits = !held.contains(&tx.sender) && gas.add(tx).is_ok();
+        if !fits {
+            held.insert(tx.sender);
+        }
+        fits
+    })
+}
+
+/// The execution that decides an admission, on its own copy of the state (pure).
+struct AdmissionSimulation {
+    csmt: CSMT,
+    /// Set when the pending txs before this one are not executed first.
+    activations: Option<crate::state_transition::ForkHeights>,
+    /// The sender account after its pending txs, when already known.
+    sender_account: Option<Vec<u8>>,
+    pending: Vec<Transaction>,
+    future: bool,
+    proposer: Address,
+    next_height: u64,
+    now_ts: u64,
+    evm_chain_id: u64,
+}
+
+impl AdmissionSimulation {
+    fn gas(&self, tx: &Transaction) -> u64 {
+        self.pending.iter().fold(tx.gas_limit, |sum, t| sum.saturating_add(t.gas_limit))
+    }
+
+    /// The sender account after `tx`, or why it is not admitted.
+    fn run(mut self, tx: &Transaction) -> Result<Option<Vec<u8>>, String> {
+        if let Some(forks) = &self.activations {
+            // Simulate under the rules of the next block (VIP-001 activation included).
+            crate::state_transition::apply_next_block_activations(&mut self.csmt, self.next_height, self.now_ts, forks);
+        }
+        if let Some(account) = self.sender_account.take() {
+            self.csmt.insert(tx.sender, account);
+        }
+        let mut execute = |t: &Transaction| {
+            StateTransitionEngine::simulate_transaction_sync(&mut self.csmt, t, self.proposer, self.next_height, self.now_ts, self.evm_chain_id)
+        };
+        for ptx in &self.pending {
+            let r = execute(ptx).map_err(|e| format!("Pending intermediate transaction failed simulation: {}", e))?;
+            if !r.success {
+                return Err("Pending intermediate transaction failed execution/simulation".to_string());
+            }
+        }
+        let receipt = execute(tx).map_err(|e| if self.future {
+            format!("Future transaction rejected during simulation: {}", e)
+        } else {
+            format!("Transaction rejected during simulation: {}", e)
+        })?;
+        if !receipt.success {
+            return Err(if self.future {
+                "Future transaction failed state execution/simulation".to_string()
+            } else {
+                "Transaction failed state execution/simulation".to_string()
+            });
+        }
+        Ok(self.csmt.get(&tx.sender).cloned())
+    }
+}
+
+/// A transaction that passed every check that needs no execution.
+struct PreparedAdmission {
+    tx: Transaction,
+    hash: [u8; 32],
+    serialized_len: usize,
+    height: u64,
+    simulation: Option<AdmissionSimulation>,
+}
 
 pub const MAX_MEMPOOL_SIZE: usize = 20_000;
 pub const MAX_MEMPOOL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
@@ -209,6 +394,33 @@ pub const MAX_PENDING_NONCE_GAP: u64 = 16;
 /// Longest interval between full mempool prunes while blocks keep coming.
 pub const FULL_PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 pub const MAX_FUTURE_BLOCK_TIME_SECS: u64 = 15;
+/// A new proposal stamped further than this from our clock is worth a warning: one of the
+/// two clocks is off, and past MAX_FUTURE_BLOCK_TIME_SECS votes are lost.
+pub const CLOCK_WARNING_SECS: u64 = 5;
+
+/// This node's clock, in seconds.
+fn clock_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Prints a clock warning, at most once a minute.
+fn warn_clock(message: String) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = clock_now();
+    let last = LAST.load(Ordering::Relaxed);
+    if now.abs_diff(last) >= 60 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        eprintln!("⚠️ [Clock] {}", message);
+    }
+}
+
+/// Where systemd-timesyncd runs, it marks a synchronized clock with a file.
+fn warn_if_clock_unsynchronized() {
+    let dir = std::path::Path::new("/run/systemd/timesync");
+    if dir.is_dir() && !dir.join("synchronized").exists() {
+        warn_clock("the system clock is not synchronized (check `timedatectl`): a validator with a wrong clock misses votes".to_string());
+    }
+}
 /// Full state snapshot cadence; between snapshots only per-block deltas are written.
 pub const STATE_SNAPSHOT_EVERY: u64 = 100;
 pub const MAX_DELTA_LOG_BYTES: u64 = 256 * 1024 * 1024;
@@ -314,19 +526,30 @@ impl FullNode {
             [0u8; 32]
         };
 
+        // The file must be the one this chain started from.
+        let (genesis_csmt, genesis_block) = genesis.build_genesis_state()?;
+        genesis.check_public_settings(genesis_block.hash())?;
+
         // Check if we already have persisted state
-        let (csmt, height, latest_block_hash) = match storage.load_state()? {
+        let (csmt, height, latest_block_hash, latest_timestamp) = match storage.load_state()? {
             Some(state) => {
+                if let Some(stored) = storage.load_block(0)? {
+                    if stored.hash() != genesis_block.hash() {
+                        return Err(format!(
+                            "Wrong genesis file for this data directory: it gives block #0 0x{}, the stored chain starts at 0x{}",
+                            hex::encode(genesis_block.hash()), hex::encode(stored.hash())
+                        ));
+                    }
+                }
                 let h = storage.get_latest_block_height()?.unwrap_or(0);
                 let latest_block = storage.load_block(h)?.ok_or("Latest block not found")?;
-                (state, h, latest_block.hash())
+                (state, h, latest_block.hash(), latest_block.header.timestamp)
             }
             None => {
                 // First initialization: build genesis block #0
-                let (genesis_csmt, genesis_block) = genesis.build_genesis_state()?;
                 storage.save_state(&genesis_csmt)?;
                 storage.save_block(&genesis_block)?;
-                (genesis_csmt, 0, genesis_block.hash())
+                (genesis_csmt, 0, genesis_block.hash(), genesis_block.header.timestamp)
             }
         };
         let mut csmt = csmt;
@@ -341,7 +564,7 @@ impl FullNode {
         let mempool = storage.load_mempool().unwrap_or_default();
 
         let security_log_path = Some(data_dir.as_ref().join("security_incidents.json"));
-        let security_incidents = if let Some(ref path) = security_log_path {
+        let mut security_incidents = if let Some(ref path) = security_log_path {
             if let Ok(data) = std::fs::read_to_string(path) {
                 serde_json::from_str::<Vec<SecurityIncident>>(&data).unwrap_or_default()
             } else {
@@ -350,6 +573,14 @@ impl FullNode {
         } else {
             Vec::new()
         };
+
+        let mut incidents_cleaned = false;
+        for incident in security_incidents.iter_mut() {
+            let before = serde_json::to_string(incident).ok();
+            drop_old_payload_excerpts(incident);
+            bound_incident(incident);
+            incidents_cleaned |= before != serde_json::to_string(incident).ok();
+        }
 
         // Tx-hash index: persisted, so only heights the file does not cover are read from
         // the blocks (all of them once, when upgrading from a version without the file).
@@ -397,6 +628,8 @@ impl FullNode {
             .or_else(|| crate::genesis::builtin_exec_v2_activation(&genesis.chain_id));
         let forks = genesis.fork_heights();
 
+        warn_if_clock_unsynchronized();
+
         let mut node = Self {
             chain_id,
             evm_chain_id,
@@ -408,6 +641,8 @@ impl FullNode {
             address,
             height,
             latest_block_hash,
+            latest_timestamp,
+            last_clock_incident: None,
             last_committed_signatures,
             last_commit_round,
             tendermint_activation,
@@ -425,9 +660,17 @@ impl FullNode {
             attestation_status,
             attestation_timestamp,
             security_incidents,
+            incident_writer: security_log_path.clone().map(IncidentWriter::start),
             security_log_path,
             peer_count: 0,
         };
+
+        // Rewrite the cleaned log now: until the next incident the file would keep the old text.
+        if incidents_cleaned {
+            if let Some(writer) = &node.incident_writer {
+                writer.save(node.security_incidents.clone());
+            }
+        }
 
         let pruned = node.prune_mempool();
         if pruned > 0 {
@@ -438,15 +681,14 @@ impl FullNode {
     }
 
     /// Records an incident in the Security Incidents Log and persists to disk
-    pub fn record_security_incident(&mut self, incident: SecurityIncident) {
-        self.security_incidents.insert(0, incident.clone());
+    pub fn record_security_incident(&mut self, mut incident: SecurityIncident) {
+        bound_incident(&mut incident);
+        self.security_incidents.insert(0, incident);
         if self.security_incidents.len() > 100 {
             self.security_incidents.truncate(100);
         }
-        if let Some(ref path) = self.security_log_path {
-            if let Ok(json_str) = serde_json::to_string_pretty(&self.security_incidents) {
-                let _ = std::fs::write(path, json_str);
-            }
+        if let Some(writer) = &self.incident_writer {
+            writer.save(self.security_incidents.clone());
         }
     }
 
@@ -476,6 +718,86 @@ impl FullNode {
 
     /// Submits a transaction to the Mempool with Anti-DoS, Anti-Replay, and Solvency protection
     pub fn submit_transaction(&mut self, tx: Transaction) -> Result<[u8; 32], String> {
+        let mut prepared = self.prepare_admission(tx)?;
+        let sender_after = match prepared.simulation.take() {
+            Some(simulation) => simulation.run(&prepared.tx)?,
+            None => None,
+        };
+        self.finish_admission(prepared, sender_after)
+    }
+
+    /// `submit_transaction` if it needs little execution; None, with nothing done, if it
+    /// needs enough to be run off the node lock (`submit_shared`).
+    pub fn submit_if_light(&mut self, tx: Transaction) -> Option<Result<[u8; 32], String>> {
+        if tx.gas_limit > INLINE_SIMULATION_GAS {
+            return None;
+        }
+        let mut prepared = match self.prepare_admission(tx) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let sender_after = match prepared.simulation.take() {
+            Some(simulation) if simulation.gas(&prepared.tx) > INLINE_SIMULATION_GAS => return None,
+            Some(simulation) => simulation.run(&prepared.tx),
+            None => Ok(None),
+        };
+        Some(sender_after.and_then(|after| self.finish_admission(prepared, after)))
+    }
+
+    fn sender_basis(&self, sender: &Address) -> SenderBasis {
+        let mut pending: Vec<_> = self.mempool.iter().filter(|t| t.sender == *sender).map(|t| (t.nonce, t.tx_hash())).collect();
+        pending.sort_unstable();
+        (self.csmt.get(sender).cloned(), pending)
+    }
+
+    /// Admission through the shared node: costly executions run on a blocking thread, a few
+    /// at a time, with no lock held, and count only if the sender did not change meanwhile.
+    pub async fn submit_shared(node: &SharedNode, tx: Transaction) -> Result<[u8; 32], String> {
+        let busy = || "node is busy checking other transactions: retry shortly".to_string();
+        let acquire = || async { tokio::time::timeout(HEAVY_ADMISSION_WAIT, HEAVY_ADMISSIONS.acquire()).await.ok().and_then(Result::ok).ok_or_else(busy) };
+        // The place is taken before the state is copied, so that waiting requests hold none.
+        let mut place = if tx.gas_limit > INLINE_SIMULATION_GAS && tx.gas_limit <= MAX_ADMISSION_GAS { Some(acquire().await?) } else { None };
+        for _ in 0..MAX_PENDING_NONCE_GAP {
+            let (prepared, simulation, basis) = {
+                let mut n = node.write().await;
+                let mut prepared = n.prepare_admission(tx.clone())?;
+                match prepared.simulation.take() {
+                    None => return n.finish_admission(prepared, None),
+                    Some(s) if s.gas(&prepared.tx) <= INLINE_SIMULATION_GAS => {
+                        let after = s.run(&prepared.tx)?;
+                        return n.finish_admission(prepared, after);
+                    }
+                    Some(s) => {
+                        let basis = n.sender_basis(&prepared.tx.sender);
+                        (prepared, s, basis)
+                    }
+                }
+            };
+            let Some(held) = place.take() else {
+                place = Some(acquire().await?);
+                continue; // prepared again, with the place held
+            };
+            let candidate = prepared.tx.clone();
+            let (held, sender_after) = tokio::task::spawn_blocking(move || {
+                let result = simulation.run(&candidate);
+                (held, result)
+            })
+            .await
+            .map_err(|e| format!("transaction check failed: {}", e))?;
+            let mut n = node.write().await;
+            if n.sender_basis(&prepared.tx.sender) == basis {
+                return n.finish_admission(prepared, sender_after?);
+            }
+            place = Some(held);
+        }
+        Err("the sender account changed while the transaction was checked: retry".to_string())
+    }
+
+    /// Every admission check up to the execution, which is returned to be run.
+    fn prepare_admission(&mut self, mut tx: Transaction) -> Result<PreparedAdmission, String> {
+        // Nothing reads the witness and neither the hash nor the signature covers it: a relayer
+        // could attach anything to someone else's transaction, so it is not kept.
+        tx.witness = None;
         let now_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -506,6 +828,13 @@ impl FullNode {
             ));
         }
 
+        if tx.gas_limit > MAX_ADMISSION_GAS {
+            return Err(format!(
+                "Transaction gas limit {} exceeds what this node accepts: {}",
+                tx.gas_limit, MAX_ADMISSION_GAS
+            ));
+        }
+
         // 1. Cross-Chain Isolation: discard tx forged for another network
         let chain_matches = tx.chain_id == self.chain_id || tx.chain_id == format!("{}", self.evm_chain_id);
         if !chain_matches {
@@ -515,10 +844,10 @@ impl FullNode {
                 timestamp: now_ts,
                 date_time: format_utc_timestamp(now_ts),
                 threat_type: "CROSS_CHAIN_REPLAY_ATTEMPT".to_string(),
-                vector: format!("Transaction rejected: chain_id '{}' differs from node '{}'", tx.chain_id, self.chain_id),
+                vector: format!("Transaction rejected: its chain_id differs from node '{}'", self.chain_id),
                 target: format!("Mempool Gateway (Sender: 0x{})", hex::encode(tx.sender)),
                 expected_hash: self.chain_id.clone(),
-                detected_hash: tx.chain_id.clone(),
+                detected_hash: payload_fingerprint(&tx.chain_id),
                 action_taken: "TX_DROPPED_ISOLATED".to_string(),
                 status: "BLOCKED_AND_AUDITED".to_string(),
                 mitigation_notes: "Cross-chain injection attempt intercepted before mempool. Packet was discarded.".to_string(),
@@ -678,25 +1007,15 @@ impl FullNode {
 
         // 4.4 Strict simulation in current state before admitting to mempool
         let next_height = self.height + 1;
-        // Sender account after this tx, recorded in `admission_cache` once it is admitted.
-        let mut projected_sender: Option<Vec<u8>> = None;
+        let forks = self.forks;
+        let (proposer, evm_chain_id) = (self.address, self.evm_chain_id);
+        let plan = |csmt: CSMT| AdmissionSimulation {
+            csmt, activations: None, sender_account: None, pending: Vec::new(), future: false,
+            proposer, next_height, now_ts, evm_chain_id,
+        };
+        let mut simulation = None;
         if tx.nonce == sender_acc.nonce {
-            let mut sim_csmt = self.csmt.clone();
-            // Simulate under the rules of the next block (VIP-001 activation included).
-            crate::state_transition::apply_next_block_activations(&mut sim_csmt, next_height, now_ts, &self.forks);
-            let receipt = crate::state_transition::StateTransitionEngine::simulate_transaction_sync(
-                &mut sim_csmt,
-                &tx,
-                self.address,
-                next_height,
-                now_ts,
-                self.evm_chain_id,
-            ).map_err(|e| format!("Transaction rejected during simulation: {}", e))?;
-
-            if !receipt.success {
-                return Err("Transaction failed state execution/simulation".to_string());
-            }
-            projected_sender = sim_csmt.get(&tx.sender).cloned();
+            simulation = Some(AdmissionSimulation { activations: Some(forks), ..plan(self.csmt.clone()) });
         } else if tx.nonce > sender_acc.nonce {
             // Verify if mempool contains contiguous sequence of preceding nonces
             let mut pending_sender_txs: Vec<&Transaction> = self.mempool
@@ -721,94 +1040,58 @@ impl FullNode {
                 .filter(|(h, next, _)| *h == self.height && *next == tx.nonce)
                 .map(|(_, _, acc)| acc.clone());
             if is_contiguous && cached.is_some() {
-                let mut sim_csmt = self.csmt.clone();
-                sim_csmt.insert(tx.sender, cached.unwrap());
-                let receipt = crate::state_transition::StateTransitionEngine::simulate_transaction_sync(
-                    &mut sim_csmt,
-                    &tx,
-                    self.address,
-                    next_height,
-                    now_ts,
-                    self.evm_chain_id,
-                ).map_err(|e| format!("Future transaction rejected during simulation: {}", e))?;
-                if !receipt.success {
-                    return Err("Future transaction failed state execution/simulation".to_string());
-                }
-                projected_sender = sim_csmt.get(&tx.sender).cloned();
+                simulation = Some(AdmissionSimulation { sender_account: cached, future: true, ..plan(self.csmt.clone()) });
             } else if is_contiguous {
-                let mut sim_csmt = self.csmt.clone();
-                for ptx in &pending_sender_txs {
-                    let r = crate::state_transition::StateTransitionEngine::simulate_transaction_sync(
-                        &mut sim_csmt,
-                        ptx,
-                        self.address,
-                        next_height,
-                        now_ts,
-                        self.evm_chain_id,
-                    ).map_err(|e| format!("Pending intermediate transaction failed simulation: {}", e))?;
-                    if !r.success {
-                        return Err("Pending intermediate transaction failed execution/simulation".to_string());
-                    }
-                }
-
-                let receipt = crate::state_transition::StateTransitionEngine::simulate_transaction_sync(
-                    &mut sim_csmt,
-                    &tx,
-                    self.address,
-                    next_height,
-                    now_ts,
-                    self.evm_chain_id,
-                ).map_err(|e| format!("Future transaction rejected during simulation: {}", e))?;
-
-                if !receipt.success {
-                    return Err("Future transaction failed state execution/simulation".to_string());
-                }
-                projected_sender = sim_csmt.get(&tx.sender).cloned();
+                let pending = pending_sender_txs.into_iter().cloned().collect();
+                simulation = Some(AdmissionSimulation { pending, future: true, ..plan(self.csmt.clone()) });
             }
             // If gap exists, accept as legitimate future nonce awaiting missing sequence.
         }
 
+        Ok(PreparedAdmission { tx, hash, serialized_len: tx_serialized_len, height: self.height, simulation })
+    }
+
+    /// Adds a checked transaction to the mempool, making room if it pays more than the cheapest.
+    fn finish_admission(&mut self, prepared: PreparedAdmission, projected_sender: Option<Vec<u8>>) -> Result<[u8; 32], String> {
+        let PreparedAdmission { tx, hash, serialized_len: tx_serialized_len, height, .. } = prepared;
+
         // 5. Bounded Mempool Protection (Prevent RAM/Disk exhaustion by count and total bytes)
-        let current_mempool_bytes: usize = match self.mempool_bytes {
+        let mut bytes: usize = match self.mempool_bytes {
             Some(b) => b,
-            None => {
-                let b = self.mempool.iter().map(|t| t.to_bytes().len()).sum();
-                self.mempool_bytes = Some(b);
-                b
-            }
+            None => self.mempool.iter().map(|t| t.to_bytes().len()).sum(),
         };
-        if self.mempool.len() >= MAX_MEMPOOL_SIZE || current_mempool_bytes.saturating_add(tx_serialized_len) > MAX_MEMPOOL_BYTES {
-            // Sort by gas_price to apply eviction policy (RBF)
-            self.mempool.sort_by_key(|t| t.gas_price);
-            if tx.gas_price <= self.mempool[0].gas_price {
-                if current_mempool_bytes.saturating_add(tx_serialized_len) > MAX_MEMPOOL_BYTES {
+        self.mempool_bytes = Some(bytes);
+        // Evict the cheapest (the earliest among equals) until count and bytes fit. The
+        // others keep their order.
+        while !self.mempool.is_empty()
+            && (self.mempool.len() >= MAX_MEMPOOL_SIZE || bytes.saturating_add(tx_serialized_len) > MAX_MEMPOOL_BYTES)
+        {
+            let (cheapest, price) = self.mempool.iter().enumerate()
+                .map(|(i, t)| (i, t.gas_price))
+                .min_by_key(|(_, price)| *price)
+                .unwrap_or((0, u64::MAX));
+            if tx.gas_price <= price {
+                if bytes.saturating_add(tx_serialized_len) > MAX_MEMPOOL_BYTES {
                     return Err(format!(
                         "Mempool is full by bytes: total size {} exceeds limit of {} bytes",
-                        current_mempool_bytes.saturating_add(tx_serialized_len), MAX_MEMPOOL_BYTES
+                        bytes.saturating_add(tx_serialized_len), MAX_MEMPOOL_BYTES
                     ));
-                } else {
-                    return Err("Mempool is full: Insufficient gas price for transaction eviction".to_string());
                 }
+                return Err("Mempool is full: Insufficient gas price for transaction eviction".to_string());
             }
-            // Evict lowest fee transactions until both count and byte constraints are satisfied
-            while !self.mempool.is_empty()
-                && (self.mempool.len() >= MAX_MEMPOOL_SIZE
-                    || self.mempool.iter().map(|t| t.to_bytes().len()).sum::<usize>().saturating_add(tx_serialized_len) > MAX_MEMPOOL_BYTES)
-            {
-                if tx.gas_price <= self.mempool[0].gas_price {
-                    return Err("Mempool is full: Insufficient gas price for transaction eviction".to_string());
-                }
-                self.mempool.remove(0); // Remove lowest fee transaction
-                self.admission_cache.clear();
-                self.mempool_bytes = None;
-            }
+            let gone = self.mempool.remove(cheapest);
+            bytes = bytes.saturating_sub(gone.to_bytes().len());
+            self.mempool_bytes = Some(bytes);
+            self.admission_cache.clear();
         }
 
         if let Some(acc) = projected_sender {
             if self.admission_cache.len() >= MAX_MEMPOOL_SIZE {
                 self.admission_cache.clear();
             }
-            self.admission_cache.insert(tx.sender, (self.height, tx.nonce + 1, acc));
+            if height == self.height {
+                self.admission_cache.insert(tx.sender, (height, tx.nonce + 1, acc));
+            }
         }
         if let Some(b) = self.mempool_bytes.as_mut() {
             *b += tx_serialized_len;
@@ -1031,14 +1314,15 @@ impl FullNode {
         };
         let last_commit_hash = Block::compute_commits_root(&last_commit);
 
+        let capped = crate::hardening::is_active(&self.csmt) || self.forks.hardening.map_or(false, |a| next_height >= a);
+        let (txs_to_include, waiting) = split_at_gas_ceilings(txs_to_include, capped);
+        self.mempool = waiting;
+
         let mut block = Block::new(
             BlockHeader {
                 height: next_height,
                 prev_hash: self.latest_block_hash,
-                timestamp: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
+                timestamp: clock_now().max(self.latest_timestamp),
                 state_root: [0u8; 32],
                 tx_root: [0u8; 32],
                 receipts_root: [0u8; 32],
@@ -1079,6 +1363,7 @@ impl FullNode {
 
         self.height = next_height;
         self.latest_block_hash = block.hash();
+        self.latest_timestamp = block.header.timestamp;
         self.last_committed_signatures = block.validator_signatures.clone();
 
         Ok(block)
@@ -1104,6 +1389,7 @@ impl FullNode {
             forks: self.forks,
             next_height: self.height + 1,
             prev_hash: self.latest_block_hash,
+            prev_timestamp: self.latest_timestamp,
             address: self.address,
             last_committed_signatures: self.last_committed_signatures.clone(),
             last_commit_round: self.last_commit_round,
@@ -1150,6 +1436,8 @@ impl FullNode {
         const MAX_TXS_PER_BLOCK: usize = 5000;
         let mut limited_txs = Vec::new();
         let mut accumulated_bytes = 0usize;
+        let capped = crate::hardening::is_active(&inp.csmt) || inp.forks.hardening.map_or(false, |a| next_height >= a);
+        let (txs_to_include, _) = split_at_gas_ceilings(txs_to_include, capped);
         for tx in txs_to_include {
             if limited_txs.len() >= MAX_TXS_PER_BLOCK {
                 break;
@@ -1182,10 +1470,7 @@ impl FullNode {
                 BlockHeader {
                     height: next_height,
                     prev_hash: inp.prev_hash,
-                    timestamp: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0),
+                    timestamp: clock_now().max(inp.prev_timestamp),
                     state_root: [0u8; 32],
                     tx_root: [0u8; 32],
                     receipts_root: [0u8; 32],
@@ -1274,6 +1559,7 @@ impl FullNode {
                 block_hash: block.hash(),
                 csmt: sim_csmt,
                 roots: (block.header.state_root, block.header.tx_root, block.header.receipts_root),
+                receipts: block.receipts.clone(),
             };
             // Execution left out some candidates: they fail their rules now, so the full
             // prune should drop them. (A mempool larger than the block is normal under load.)
@@ -1353,7 +1639,7 @@ impl FullNode {
         if rr != block.header.receipts_root {
             return Err("receipts_root mismatch".to_string());
         }
-        Ok((ExecutedBlock { base_hash: snap.base_hash, block_hash: block.hash(), csmt: sim, roots: (sr, txr, rr) }, receipts))
+        Ok((ExecutedBlock { base_hash: snap.base_hash, block_hash: block.hash(), csmt: sim, roots: (sr, txr, rr), receipts: receipts.clone() }, receipts))
     }
 
     /// Checks a Tendermint proposal's block against everything `apply_block` will check,
@@ -1368,6 +1654,33 @@ impl FullNode {
 
     /// Every check of `validate_tm_proposal` except the re-execution (cheap; done under
     /// the node lock). Returns the state to execute the proposal on.
+    /// Checks that the parts of a proposed block that the proposer's signature does not
+    /// cover directly are the ones its signed header commits to. A copy that fails was not
+    /// what the proposer signed (anyone relaying it can alter these parts), so it must be
+    /// ignored rather than judged: judging it would take the place of the genuine one.
+    /// Transaction signatures, which bind the fields the tx hash leaves out, are checked by
+    /// the caller.
+    /// `tx_root` is the root of the transactions the copy carries (or lists, if compact).
+    pub fn tm_proposal_body_check(&self, block: &Block, tx_root: [u8; 32]) -> Result<(), String> {
+        let h = block.header.height;
+        if !block.validator_signatures.is_empty() || block.commit_round != 0 {
+            return Err("a proposal must not carry a commit certificate".to_string());
+        }
+        if tx_root != block.header.tx_root {
+            return Err("tx_root mismatch".to_string());
+        }
+        if block.header.last_commit_hash != Block::compute_commits_root(&block.last_commit) {
+            return Err("last_commit does not match header.last_commit_hash".to_string());
+        }
+        // Also binds last_commit_round: the signatures only verify for the right round.
+        if h == self.height + 1 && h > 1 && !self.validator_set.check_commit_supermajority(
+            &self.chain_id, h - 1, block.last_commit_round, &block.header.prev_hash, &block.last_commit,
+        )? {
+            return Err("last_commit lacks a quorum for the previous block".to_string());
+        }
+        Ok(())
+    }
+
     pub fn tm_proposal_precheck(&self, block: &Block, proposal_round: u64) -> Result<ExecSnapshot, String> {
         let h = block.header.height;
         if h != self.height + 1 {
@@ -1379,13 +1692,15 @@ impl FullNode {
         if block.header.prev_hash != self.latest_block_hash {
             return Err("proposal prev_hash does not match our latest block".to_string());
         }
-        if !block.validator_signatures.is_empty() || block.commit_round != 0 {
-            return Err("a proposal must not carry a commit certificate".to_string());
-        }
+        self.tm_proposal_body_check(block, Block::compute_tx_root(&block.transactions))?;
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        // Round 0 blocks were stamped moments ago (later rounds may re-propose older ones).
+        if proposal_round == 0 && block.header.timestamp.abs_diff(now_secs) > CLOCK_WARNING_SECS {
+            warn_clock(format!("the proposal for block #{} is stamped {} s away from this node's clock: check both system clocks", h, block.header.timestamp.abs_diff(now_secs)));
+        }
         if block.header.timestamp > now_secs.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS) {
             return Err(format!("proposal timestamp {} is in the future", block.header.timestamp));
         }
@@ -1393,9 +1708,6 @@ impl FullNode {
             if block.header.timestamp < prev.header.timestamp {
                 return Err("proposal timestamp is older than the previous block".to_string());
             }
-        }
-        if Block::compute_tx_root(&block.transactions) != block.header.tx_root {
-            return Err("tx_root mismatch".to_string());
         }
         let max_round = proposal_round.min(MAX_TENDERMINT_COMMIT_ROUND);
         let proposer_ok = (0..=max_round).any(|r| {
@@ -1407,14 +1719,6 @@ impl FullNode {
                 .collect();
             return Err(format!("block was not built by a proposer of this height (expected one of {:?} for rounds 0..={}, local height {})",
                 expected, max_round, self.height));
-        }
-        if block.header.last_commit_hash != Block::compute_commits_root(&block.last_commit) {
-            return Err("last_commit does not match header.last_commit_hash".to_string());
-        }
-        if h > 1 && !self.validator_set.check_commit_supermajority(
-            &self.chain_id, h - 1, block.last_commit_round, &block.header.prev_hash, &block.last_commit,
-        )? {
-            return Err("last_commit lacks a quorum for the previous block".to_string());
         }
         let block_tx_bytes: usize = block.transactions.iter().map(|t| t.to_bytes().len()).sum();
         if block_tx_bytes > MAX_BLOCK_TX_BYTES {
@@ -1439,7 +1743,9 @@ impl FullNode {
     }
 
     /// Validates and applies a block received from P2P network with strict BFT consensus verification
-    pub async fn apply_block(&mut self, block: Block) -> Result<[u8; 32], String> {
+    pub async fn apply_block(&mut self, mut block: Block) -> Result<[u8; 32], String> {
+        // Not signed, not read: whoever relayed the block could have added it.
+        block.transactions.iter_mut().for_each(|t| t.witness = None);
         let mut stages = StageTimer::new();
         if block.header.height != self.height + 1 {
             return Err(format!(
@@ -1460,57 +1766,6 @@ impl FullNode {
         // anything executes it, including when an execution of this header is cached.
         if Block::compute_tx_root(&block.transactions) != block.header.tx_root {
             return Err("tx_root mismatch".to_string());
-        }
-
-        // 1. Timestamp Verification against Time Warp / Excessive Temporal Drift
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if block.header.timestamp > now_secs.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS) {
-            let now_ts = now_secs;
-            self.record_security_incident(SecurityIncident {
-                id: format!("INC-{}", now_ts % 100000),
-                timestamp: now_ts,
-                date_time: format_utc_timestamp(now_ts),
-                threat_type: "TIME_WARP_CONSENSUS_ATTACK".to_string(),
-                vector: format!("Timestamp too far in the future: {} > {} + {}", block.header.timestamp, now_secs, MAX_FUTURE_BLOCK_TIME_SECS),
-                target: "Consensus Engine Timestamp Validator".to_string(),
-                expected_hash: format!("Max timestamp: {}", now_secs + MAX_FUTURE_BLOCK_TIME_SECS),
-                detected_hash: format!("{}", block.header.timestamp),
-                action_taken: "BLOCK_PROPOSAL_DISCARDED".to_string(),
-                status: "BLOCKED_AND_AUDITED".to_string(),
-                mitigation_notes: "Attempted future block timestamp manipulation. Rejected.".to_string(),
-            });
-            return Err(format!(
-                "Block Rejection: Future timestamp ({} > now {} + {})",
-                block.header.timestamp, now_secs, MAX_FUTURE_BLOCK_TIME_SECS
-            ));
-        }
-        stages.mark("checks");
-        let prev_loaded = self.storage.load_block(self.height);
-        stages.mark("load_prev");
-        if let Ok(Some(prev_block)) = prev_loaded {
-            if block.header.timestamp < prev_block.header.timestamp {
-                let now_ts = now_secs;
-                self.record_security_incident(SecurityIncident {
-                    id: format!("INC-{}", now_ts % 100000),
-                    timestamp: now_ts,
-                    date_time: format_utc_timestamp(now_ts),
-                    threat_type: "TIME_INVERSION_ATTACK".to_string(),
-                    vector: format!("Timestamp less than or equal to previous block: {} <= {}", block.header.timestamp, prev_block.header.timestamp),
-                    target: "Consensus Engine Monotonic Clock".to_string(),
-                    expected_hash: format!("> {}", prev_block.header.timestamp),
-                    detected_hash: format!("{}", block.header.timestamp),
-                    action_taken: "BLOCK_PROPOSAL_DISCARDED".to_string(),
-                    status: "BLOCKED_AND_AUDITED".to_string(),
-                    mitigation_notes: "Chronological time inversion detected on chain. Rejected.".to_string(),
-                });
-                return Err(format!(
-                    "Block Rejection: Timestamp less than or equal to previous block ({} <= {})",
-                    block.header.timestamp, prev_block.header.timestamp
-                ));
-            }
         }
 
         // 2. Deterministic Proposer Validation (permits round advance if validator misses).
@@ -1607,6 +1862,66 @@ impl FullNode {
             }
         }
 
+        // 3.2 Timestamp Verification against Time Warp / Excessive Temporal Drift. Judged
+        // only on certified blocks; one refused for being ahead of our clock is retried.
+        let new_clock_incident = self.last_clock_incident != Some(block.hash());
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if block.header.timestamp > now_secs.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS) {
+            let now_ts = now_secs;
+            if new_clock_incident {
+                self.record_security_incident(SecurityIncident {
+                    id: format!("INC-{}", now_ts % 100000),
+                    timestamp: now_ts,
+                    date_time: format_utc_timestamp(now_ts),
+                    threat_type: "TIME_WARP_CONSENSUS_ATTACK".to_string(),
+                    vector: format!("Timestamp too far in the future: {} > {} + {}", block.header.timestamp, now_secs, MAX_FUTURE_BLOCK_TIME_SECS),
+                    target: "Consensus Engine Timestamp Validator".to_string(),
+                    expected_hash: format!("Max timestamp: {}", now_secs + MAX_FUTURE_BLOCK_TIME_SECS),
+                    detected_hash: format!("{}", block.header.timestamp),
+                    action_taken: "BLOCK_PROPOSAL_DISCARDED".to_string(),
+                    status: "BLOCKED_AND_AUDITED".to_string(),
+                    mitigation_notes: "Attempted future block timestamp manipulation. Rejected.".to_string(),
+                });
+                self.last_clock_incident = Some(block.hash());
+            }
+            warn_clock(format!("block #{} is certified {} s ahead of this node's clock: check the system clock", block.header.height, block.header.timestamp - now_secs));
+            return Err(format!(
+                "Block Rejection: Future timestamp ({} > now {} + {})",
+                block.header.timestamp, now_secs, MAX_FUTURE_BLOCK_TIME_SECS
+            ));
+        }
+        stages.mark("checks");
+        let prev_loaded = self.storage.load_block(self.height);
+        stages.mark("load_prev");
+        if let Ok(Some(prev_block)) = prev_loaded {
+            if block.header.timestamp < prev_block.header.timestamp {
+                let now_ts = now_secs;
+                if new_clock_incident {
+                    self.record_security_incident(SecurityIncident {
+                        id: format!("INC-{}", now_ts % 100000),
+                        timestamp: now_ts,
+                        date_time: format_utc_timestamp(now_ts),
+                        threat_type: "TIME_INVERSION_ATTACK".to_string(),
+                        vector: format!("Timestamp earlier than the previous block: {} < {}", block.header.timestamp, prev_block.header.timestamp),
+                        target: "Consensus Engine Monotonic Clock".to_string(),
+                        expected_hash: format!(">= {}", prev_block.header.timestamp),
+                        detected_hash: format!("{}", block.header.timestamp),
+                        action_taken: "BLOCK_PROPOSAL_DISCARDED".to_string(),
+                        status: "BLOCKED_AND_AUDITED".to_string(),
+                        mitigation_notes: "Chronological time inversion detected on chain. Rejected.".to_string(),
+                    });
+                    self.last_clock_incident = Some(block.hash());
+                }
+                return Err(format!(
+                    "Block Rejection: Timestamp earlier than the previous block ({} < {})",
+                    block.header.timestamp, prev_block.header.timestamp
+                ));
+            }
+        }
+
         // 4. STRICT validation of state transition against claimed proposer root.
         //    Does NOT overwrite header; re-executes ALL txs (fails if any does not apply)
         //    and compares recomputed roots with those in block signed by 2/3 + 1.
@@ -1618,13 +1933,13 @@ impl FullNode {
         let cached = self.exec_cache.lock().ok().and_then(|mut c| c.take())
             .filter(|e| e.base_hash == self.latest_block_hash && e.block_hash == block_hash_now);
         let cache_hit = cached.is_some();
-        let (sim_csmt, (calculated_state_root, calculated_tx_root, calculated_receipts_root)) = match cached {
+        let (sim_csmt, (calculated_state_root, calculated_tx_root, calculated_receipts_root), receipts) = match cached {
             // Same block on the same state was already executed (build or validation).
-            Some(e) => (e.csmt, e.roots),
+            Some(e) => (e.csmt, e.roots, e.receipts),
             None => {
                 let mut sim_csmt = self.csmt.clone();
-                let roots = StateTransitionEngine::validate_block_strict_with_forks(&mut sim_csmt, &block, self.evm_chain_id, self.exec_v2_activation, self.forks()).await.map(|(roots, _)| roots)?;
-                (sim_csmt, roots)
+                let (roots, receipts) = StateTransitionEngine::validate_block_strict_with_forks(&mut sim_csmt, &block, self.evm_chain_id, self.exec_v2_activation, self.forks()).await?;
+                (sim_csmt, roots, receipts)
             }
         };
 
@@ -1657,6 +1972,10 @@ impl FullNode {
             ));
         }
 
+        // Receipts travel beside the signed header: store what this execution produced, not
+        // what arrived.
+        block.receipts = receipts;
+
         // Update local validator_set from CSMT resulting from block execution
         if let Some(bytes) = sim_csmt.get(&crate::account::VALIDATOR_SET_CSMT_KEY) {
             if let Ok(vset) = crate::consensus::ValidatorSet::from_bytes(bytes) {
@@ -1678,6 +1997,7 @@ impl FullNode {
         self.last_commit_round = block.commit_round;
         self.height = block.header.height;
         self.latest_block_hash = block.hash();
+        self.latest_timestamp = block.header.timestamp;
         self.storage.save_block(&block)?;
         stages.mark("save_block");
         // Full snapshot only every STATE_SNAPSHOT_EVERY blocks (or if the log grew large):

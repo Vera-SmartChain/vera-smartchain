@@ -6,12 +6,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use ed25519_dalek::SigningKey;
 
+use vera_blockchain::validator_application::key_from_hex;
 use vera_blockchain::genesis::GenesisConfig;
 use vera_blockchain::node::{FullNode, SharedNode};
 use vera_blockchain::observe;
-use vera_blockchain::p2p::{P2PEvent, P2PPayload, P2PService, SyncRequest, SyncResponse, MAX_SYNC_RESPONSE_BYTES};
+use vera_blockchain::p2p::{P2PEvent, P2PPayload, P2PService, SyncGate, SyncRequest, SyncResponse, MAX_SYNC_RESPONSE_BYTES};
 use vera_blockchain::p2p::wire::MAX_P2P_FRAME_SIZE;
 use vera_blockchain::rpc::{RpcError, RpcHandler, RpcRequest, RpcResponse};
+use vera_blockchain::rpc_server;
 
 /// Equivocation guard (hotfix v0.2.4.3): this validator signs AT MOST ONE block per height.
 ///
@@ -420,22 +422,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(kf) = key_file {
             let content = std::fs::read_to_string(&kf)
                 .map_err(|e| format!("Error reading key-file '{}': {}", kf, e))?;
-            let trimmed = content.trim().trim_start_matches("0x");
-            let bytes = hex::decode(trimmed)
-                .map_err(|e| format!("Invalid hex format in key-file: {}", e))?;
-            if bytes.len() != 32 {
-                return Err(format!("Key must be 32 bytes (64 hex characters), found {} bytes", bytes.len()).into());
-            }
-            let mut key_bytes = [0u8; 32];
-            key_bytes.copy_from_slice(&bytes);
-            println!("[OK] Validator key securely loaded from: {}", kf);
-            Some(SigningKey::from_bytes(&key_bytes))
+            let key = key_from_hex(&content).map_err(|e| format!("Invalid key-file '{}': {}", kf, e))?;
+            println!("[OK] Validator key loaded from: {}", kf);
+            Some(key)
         } else if let Some(kh) = key_hex {
-            let trimmed = kh.trim().trim_start_matches("0x");
-            let bytes = hex::decode(trimmed)?;
-            let mut key_bytes = [0u8; 32];
-            key_bytes.copy_from_slice(&bytes);
-            Some(SigningKey::from_bytes(&key_bytes))
+            eprintln!("Warning: --key puts the private key in the process list, visible to other users of this machine. Use --key-file <path>.");
+            Some(key_from_hex(&kh).map_err(|e| format!("Invalid --key: {}", e))?)
         } else {
             // Generate temporary validation key
             use rand::rngs::OsRng;
@@ -449,6 +441,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hw = vera_blockchain::hw::profile();
     println!("Hardware:       {} thread(s) ({}), {} MiB memory, {} | signature cache {} entries",
         hw.threads, hw.threads_source, hw.memory_bytes / (1024 * 1024), hw.simd, hw.signature_cache_entries());
+    // Two nodes on one data directory would sign without seeing each other's votes.
+    // Held until the process ends.
+    let _data_dir_lock = lock_data_dir(&data_dir)?;
     let node = FullNode::load_or_init(&data_dir, &genesis, signing_key)?;
     println!("Node initialized successfully!");
     println!("Height:     {}", node.height);
@@ -492,6 +487,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&local_height),
     );
     p2p_service.tx_event_tx = Some(gossip_tx_tx);
+    let gossip_tx_bytes = Arc::clone(&p2p_service.tx_queue_bytes);
     let p2p_service = Arc::new(p2p_service);
     let p2p_addr: std::net::SocketAddr = format!("{}:{}", p2p_bind, p2p_port).parse()?;
 
@@ -530,6 +526,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut tick = tokio::time::interval(tokio::time::Duration::from_millis(50));
         let mut sync_tick_counter: u64 = 0;
         let full_prune_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sync_gate = SyncGate::default();
+        // Costly gossiped transactions waiting to be checked; beyond this they are dropped
+        // (peers send pending ones again).
+        let heavy_gossip = Arc::new(tokio::sync::Semaphore::new(64));
         let mut last_announce: Option<(std::net::SocketAddr, std::time::Instant)> = None;
         loop {
             // biased: consensus messages and timers before the tick, and all of them before
@@ -611,16 +611,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Err(_) => break,
                         }
                     }
+                    for tx in &batch {
+                        vera_blockchain::p2p::dequeued(&gossip_tx_bytes, tx);
+                    }
                     // Signatures verified in parallel off the event loop (cached), then
-                    // the whole batch admitted under one write lock.
+                    // the light ones of the batch admitted under one write lock.
                     let batch = tokio::task::spawn_blocking(move || {
                         vera_blockchain::state_transition::preverify_signatures(&batch);
                         batch
                     }).await.unwrap_or_default();
+                    let mut heavy = Vec::new();
                     let accepted: Vec<_> = {
                         let mut n = event_node.write().await;
-                        batch.into_iter().filter(|tx| n.submit_transaction(tx.clone()).is_ok()).collect()
+                        batch.into_iter().filter(|tx| match n.submit_if_light(tx.clone()) {
+                            Some(result) => result.is_ok(),
+                            None => {
+                                heavy.push(tx.clone());
+                                false
+                            }
+                        }).collect()
                     };
+                    for tx in heavy {
+                        admit_heavy(&event_node, &event_pm, &heavy_gossip, tx);
+                    }
                     if !accepted.is_empty() {
                         let mut pm = event_pm.lock().await;
                         for tx in accepted {
@@ -632,10 +645,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             match event {
                 P2PEvent::NewTransaction(tx) => {
-                    let mut n = event_node.write().await;
-                    if let Ok(_) = n.submit_transaction(tx.clone()) {
-                        let mut pm = event_pm.lock().await;
-                        pm.broadcast(P2PPayload::NewTransaction(tx), None).await;
+                    let mut tx = tx;
+                    tx.witness = None; // not relayed either (see submit_transaction)
+                    let light = event_node.write().await.submit_if_light(tx.clone());
+                    match light {
+                        Some(Ok(_)) => event_pm.lock().await.broadcast(P2PPayload::NewTransaction(tx), None).await,
+                        Some(Err(_)) => {}
+                        None => admit_heavy(&event_node, &event_pm, &heavy_gossip, tx),
                     }
                 }
                 P2PEvent::BlockProposal(block) => {
@@ -775,46 +791,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 P2PEvent::SyncRequest { peer_addr, req } => {
-                    let n = event_node.read().await;
-                    let max_b = req.bounded_max_blocks();
-                    let mut blocks = Vec::new();
-                    for h in req.from_height..(req.from_height + max_b as u64) {
-                        if let Ok(Some(b)) = n.storage.load_block(h) {
-                            if blocks.is_empty() {
-                                // Check if single block exceeds frame limit
-                                let single_frame_len = 1 + serde_json::to_vec(&P2PPayload::SyncResponse(SyncResponse { blocks: vec![b.clone()] }))
-                                    .map(|v| v.len())
-                                    .unwrap_or(0);
-                                if single_frame_len > MAX_P2P_FRAME_SIZE {
-                                    eprintln!(
-                                        "❌ [Sync Warning] block #{} exceeds P2P frame limit ({} > {} bytes), cannot be served",
-                                        b.header.height, single_frame_len, MAX_P2P_FRAME_SIZE
-                                    );
-                                    break;
-                                }
-                                blocks.push(b);
-                            } else {
-                                let mut test_blocks = blocks.clone();
-                                test_blocks.push(b.clone());
-                                let test_frame_len = 1 + serde_json::to_vec(&P2PPayload::SyncResponse(SyncResponse { blocks: test_blocks }))
-                                    .map(|v| v.len())
-                                    .unwrap_or(0);
-                                if test_frame_len > MAX_SYNC_RESPONSE_BYTES {
-                                    break;
-                                }
-                                blocks.push(b);
+                    // Answered in its own task, with no node lock held while blocks are
+                    // read and encoded.
+                    let Some(place) = sync_gate.enter(peer_addr) else { continue };
+                    let storage = event_node.read().await.storage.clone();
+                    let pm = Arc::clone(&event_pm);
+                    tokio::spawn(async move {
+                        let _place = place;
+                        let answer = tokio::task::spawn_blocking(move || {
+                            SyncResponse::collect(|h| storage.load_block(h).ok().flatten(), req.from_height,
+                                req.bounded_max_blocks(), MAX_SYNC_RESPONSE_BYTES, MAX_P2P_FRAME_SIZE)
+                        }).await;
+                        if let Ok(answer) = answer {
+                            // try_send: waiting on a peer that stopped reading, with the peer
+                            // table locked, would stop all networking.
+                            let pm = pm.lock().await;
+                            if let Some(peer) = pm.peers.get(&peer_addr) {
+                                let _ = peer.tx.try_send(P2PPayload::SyncResponse(answer));
                             }
-                        } else {
-                            break;
                         }
-                    }
-                    drop(n);
-                    // try_send: waiting on a peer that stopped reading, with the peer
-                    // table locked, would stop all networking.
-                    let pm = event_pm.lock().await;
-                    if let Some(peer) = pm.peers.get(&peer_addr) {
-                        let _ = peer.tx.try_send(P2PPayload::SyncResponse(SyncResponse::new(blocks)));
-                    }
+                    });
                 }
                 P2PEvent::SyncResponse { peer_addr, res } => {
                     let mut n = event_node.write().await;
@@ -943,6 +939,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         observe::StallEvent::Recovered(d) => eprintln!("🛑 [Watchdog] The node responds again after about {:.1} s", d.as_secs_f64()),
     });
 
+    let connections = Arc::new(tokio::sync::Semaphore::new(rpc_server::MAX_RPC_CONNECTIONS));
+    let batches = Arc::new(tokio::sync::Semaphore::new(rpc_server::MAX_CONCURRENT_BATCHES));
+    let mut last_full_warning: Option<std::time::Instant> = None;
     loop {
         // A failed accept (for example, no file descriptors left) must not end the node.
         let mut socket = match listener.accept().await {
@@ -953,15 +952,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
+        let place = match Arc::clone(&connections).try_acquire_owned() {
+            Ok(place) => place,
+            Err(_) => {
+                if last_full_warning.map_or(true, |t| t.elapsed() > std::time::Duration::from_secs(60)) {
+                    eprintln!("⚠️ [RPC] {} connections open: new ones are being closed", rpc_server::MAX_RPC_CONNECTIONS);
+                    last_full_warning = Some(std::time::Instant::now());
+                }
+                continue; // dropping the socket closes it
+            }
+        };
         let node_ref = Arc::clone(&shared_node);
         let node_pm = Arc::clone(&peer_manager);
 
+        let batches = Arc::clone(&batches);
         tokio::spawn(async move {
+            let _place = place;
             let read_task = async {
                 let mut buffer = Vec::new();
                 let mut temp_buf = [0u8; 8192];
                 let mut content_length: Option<usize> = None;
                 let mut header_end: Option<usize> = None;
+                let mut json_end = rpc_server::JsonEnd::default();
 
                 loop {
                     match socket.read(&mut temp_buf).await {
@@ -971,10 +983,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 // Reject and abort connection if exceeding 1 MB
                                 return Err("Payload exceeds maximum allowed limit of 1MB".to_string());
                             }
+                            let seen = buffer.len();
                             buffer.extend_from_slice(&temp_buf[..n]);
 
                             if header_end.is_none() {
-                                if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                                // Only the new bytes (and the 3 before them) can complete it.
+                                let from = seen.saturating_sub(3);
+                                if let Some(pos) = buffer[from..].windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + from) {
                                     header_end = Some(pos + 4);
                                     let header_str = String::from_utf8_lossy(&buffer[..pos]);
                                     for line in header_str.lines() {
@@ -998,7 +1013,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             } else if !buffer.is_empty() && (buffer[0] == b'{' || buffer[0] == b'[') {
                                 // Only stop reading JSON without headers if syntactically closed
-                                if serde_json::from_slice::<serde_json::Value>(&buffer).is_ok() {
+                                if json_end.feed(&temp_buf[..n]) {
                                     break;
                                 }
                             }
@@ -1021,7 +1036,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         err_body.len(),
                         err_body
                     );
-                    let _ = socket.write_all(http_response.as_bytes()).await;
+                    write_response(&mut socket, &http_response).await;
                     return;
                 }
                 _ => return, // Silently disconnect on timeout
@@ -1033,7 +1048,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // CORS Preflight Support (OPTIONS)
                 if request_str.starts_with("OPTIONS") {
                     let http_response = "HTTP/1.1 200 OK\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\n\r\n";
-                    let _ = socket.write_all(http_response.as_bytes()).await;
+                    write_response(&mut socket, &http_response).await;
                     return;
                 }
 
@@ -1052,7 +1067,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         body.len(),
                         body
                     );
-                    let _ = socket.write_all(http_response.as_bytes()).await;
+                    write_response(&mut socket, &http_response).await;
                     return;
                 }
 
@@ -1070,7 +1085,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 // Support JSON-RPC Batch Requests (MetaMask frequently uses [{...}, {...}])
                 if trimmed.starts_with('[') {
+                    // Taken before the batch is parsed and kept until its answer is built.
+                    // Not while it is written: a client reading slowly would keep others
+                    // out (memory held by unread answers has its own budget).
+                    let batch_place = match tokio::time::timeout(rpc_server::BATCH_PLACE_WAIT, batches.acquire()).await {
+                        Ok(Ok(place)) => place,
+                        _ => {
+                            let busy = batch_error(serde_json::Value::Null, "node is busy with other batches: retry shortly".to_string());
+                            send_json(&mut socket, &serde_json::to_string(&busy).unwrap_or_default()).await;
+                            return;
+                        }
+                    };
                     if let Ok(batch_reqs) = serde_json::from_str::<Vec<RpcRequest>>(trimmed) {
+                        if batch_reqs.len() > rpc_server::MAX_BATCH_REQUESTS {
+                            let refusal = batch_error(serde_json::Value::Null, format!("batch of {} calls: at most {}", batch_reqs.len(), rpc_server::MAX_BATCH_REQUESTS));
+                            send_json(&mut socket, &serde_json::to_string(&refusal).unwrap_or_default()).await;
+                            return;
+                        }
                         // Native raw txs of the batch get their signatures verified in parallel
                         // off the async workers first (cached), so each admission below only
                         // holds the node lock for the nonce/balance checks.
@@ -1087,7 +1118,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         let mut batch_res = Vec::new();
                         let mut to_gossip = Vec::new();
+                        let batch_started = std::time::Instant::now();
+                        let mut answer_bytes = 0usize;
                         for req in batch_reqs {
+                            if batch_started.elapsed() > rpc_server::MAX_BATCH_TIME || answer_bytes >= rpc_server::MAX_BATCH_RESPONSE_BYTES {
+                                batch_res.push(batch_error(req.id, "batch too long or its answer too large: send fewer calls".to_string()));
+                                continue;
+                            }
                             let is_send_raw = req.method == "eth_sendRawTransaction" || req.method == "vera_sendRawTransaction";
                             let method_name = req.method.clone();
                             let detail = observe::describe_call(&req.method, &req.params);
@@ -1099,6 +1136,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     to_gossip.push(tx);
                                 }
                             }
+                            let size = res.result.as_ref().map_or(0, |v| v.to_string().len());
+                            if answer_bytes + size > rpc_server::MAX_BATCH_RESPONSE_BYTES {
+                                // this answer does not fit: it and the rest are refused
+                                answer_bytes = rpc_server::MAX_BATCH_RESPONSE_BYTES;
+                                batch_res.push(batch_error(res.id, "batch answer too large: send fewer calls".to_string()));
+                                continue;
+                            }
+                            answer_bytes += size;
                             batch_res.push(res);
                         }
                         if !to_gossip.is_empty() {
@@ -1108,13 +1153,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         let res_json = serde_json::to_string(&batch_res).unwrap_or_default();
+                        drop(batch_place);
                         // Silent in release
-                        let http_response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n\r\n{}",
-                            res_json.len(),
-                            res_json
-                        );
-                        let _ = socket.write_all(http_response.as_bytes()).await;
+                        send_json(&mut socket, &res_json).await;
                         return;
                     }
                 }
@@ -1137,7 +1178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         res_json.len(),
                         res_json
                     );
-                    let _ = socket.write_all(http_response.as_bytes()).await;
+                    write_response(&mut socket, &http_response).await;
                 } else {
                     let err_res = RpcResponse {
                         jsonrpc: "2.0".to_string(),
@@ -1155,9 +1196,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         res_json.len(),
                         res_json
                     );
-                    let _ = socket.write_all(http_response.as_bytes()).await;
+                    write_response(&mut socket, &http_response).await;
                 }
             }
         });
+    }
+}
+
+/// Writes an HTTP response, giving up on a client that does not read it.
+async fn write_response(socket: &mut tokio::net::TcpStream, response: &str) {
+    static LARGE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(rpc_server::LARGE_ANSWERS_BUDGET_KIB);
+    let _share = if response.len() > rpc_server::LARGE_ANSWER_BYTES {
+        match LARGE.try_acquire_many((response.len() / 1024).min(rpc_server::LARGE_ANSWERS_BUDGET_KIB) as u32) {
+            Ok(share) => Some(share),
+            Err(_) => return, // too many large answers still unread: this one is dropped
+        }
+    } else {
+        None
+    };
+    let _ = tokio::time::timeout(rpc_server::RPC_WRITE_TIMEOUT, socket.write_all(response.as_bytes())).await;
+}
+
+async fn send_json(socket: &mut tokio::net::TcpStream, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    write_response(socket, &response).await;
+}
+
+fn batch_error(id: serde_json::Value, message: String) -> RpcResponse {
+    RpcResponse { jsonrpc: "2.0".to_string(), id, result: None, error: Some(RpcError { code: -32005, message, data: None }) }
+}
+
+/// Checks a costly gossiped transaction in its own task and relays it if admitted.
+fn admit_heavy(
+    node: &SharedNode,
+    pm: &vera_blockchain::p2p::SharedPeerManager,
+    queue: &Arc<tokio::sync::Semaphore>,
+    tx: vera_blockchain::transaction::Transaction,
+) {
+    let Ok(place) = Arc::clone(queue).try_acquire_owned() else { return };
+    let (node, pm) = (Arc::clone(node), Arc::clone(pm));
+    tokio::spawn(async move {
+        let _place = place;
+        if FullNode::submit_shared(&node, tx.clone()).await.is_ok() {
+            pm.lock().await.broadcast(P2PPayload::NewTransaction(tx), None).await;
+        }
+    });
+}
+
+fn lock_data_dir(data_dir: &str) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("Error creating data directory '{}': {}", data_dir, e))?;
+    let path = std::path::Path::new(data_dir).join("node.lock");
+    // Locking works on a read-only handle too (a lock file left by another user).
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+        .or_else(|_| std::fs::File::open(&path))
+        .map_err(|e| format!("Error opening '{}': {}", path.display(), e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!("Data directory '{}' is already in use by another node", data_dir)),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("Error locking '{}': {}", path.display(), e)),
     }
 }
