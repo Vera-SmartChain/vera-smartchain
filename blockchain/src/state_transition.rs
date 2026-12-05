@@ -2,7 +2,8 @@ use crate::account::{Account, Address, ExecutionReceipt, address_from_hex};
 use crate::block::Block;
 use crate::csmt::CSMT;
 use crate::transaction::Transaction;
-use vera_engine_v2::{ComputationGraph, canonical_encode};
+use crate::transaction::parse_graph_program;
+use vera_engine_v2::canonical_encode;
 
 // ---------------------------------------------------------------------------------------
 // Signature verification cache + parallel pre-verification.
@@ -607,11 +608,14 @@ impl StateTransitionEngine {
                     sender_account.balance -= tx.amount;
                 }
             }
-        } else if let Ok(graph) = serde_json::from_slice::<ComputationGraph>(&tx.program) {
-            // Execution of native VERA Engine v2 smart contract
-            trace_root = crate::chain_hash::hash256(&canonical_encode(&graph));
-            execution_success = true;
-            if sender_account.balance >= tx.amount {
+        } else if let Some(parsed) = parse_graph_program(&tx.program) {
+            // Execution of native VERA Engine v2 smart contract. A graph that breaks the
+            // rules fails the transaction without reaching the engine.
+            execution_success = parsed.is_ok();
+            if let Ok(graph) = &parsed {
+                trace_root = crate::chain_hash::hash256(&canonical_encode(graph));
+            }
+            if execution_success && sender_account.balance >= tx.amount {
                 if let Some(recipient_addr) = tx.to {
                     if recipient_addr != tx.sender {
                         sender_account.balance -= tx.amount;
@@ -885,6 +889,11 @@ impl StateTransitionEngine {
         exec_v2_activation: Option<u64>,
         forks: ForkHeights,
     ) -> Result<(([u8; 32], [u8; 32], [u8; 32]), Vec<ExecutionReceipt>), String> {
+        // The header is what validators sign: refuse another body before executing any of it.
+        if Block::compute_tx_root(&block.transactions) != block.header.tx_root {
+            return Err("tx_root mismatch".to_string());
+        }
+
         // Validation of previous commits root in header
         if block.header.height > 1 {
             let expected_commit_hash = Block::compute_commits_root(&block.last_commit);

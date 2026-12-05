@@ -125,11 +125,23 @@ impl RlpItem {
     }
 }
 
+/// Deepest list nesting accepted. Ethereum transactions use 4 levels at most; the limit
+/// keeps the recursion (decoding, re-encoding and drop) far from the end of the stack.
+const MAX_RLP_DEPTH: usize = 32;
+
 fn decode_rlp(data: &[u8]) -> Result<(RlpItem, usize), String> {
+    decode_rlp_at(data, 0)
+}
+
+/// `depth` is the number of lists around `data`.
+fn decode_rlp_at(data: &[u8], depth: usize) -> Result<(RlpItem, usize), String> {
     if data.is_empty() {
         return Err("RLP data empty".to_string());
     }
     let prefix = data[0];
+    if prefix >= 0xc0 && depth >= MAX_RLP_DEPTH {
+        return Err("RLP lists nested too deeply".to_string());
+    }
     if prefix <= 0x7f {
         Ok((RlpItem::Bytes(vec![prefix]), 1))
     } else if prefix <= 0xb7 {
@@ -147,7 +159,7 @@ fn decode_rlp(data: &[u8]) -> Result<(RlpItem, usize), String> {
         for &b in &data[1..1 + len_of_len] {
             len = (len << 8) | (b as usize);
         }
-        if data.len() < 1 + len_of_len + len {
+        if len > data.len() - 1 - len_of_len {
             return Err("RLP long string out of bounds".to_string());
         }
         Ok((RlpItem::Bytes(data[1 + len_of_len..1 + len_of_len + len].to_vec()), 1 + len_of_len + len))
@@ -160,7 +172,7 @@ fn decode_rlp(data: &[u8]) -> Result<(RlpItem, usize), String> {
         let mut offset = 0;
         let subdata = &data[1..1 + list_len];
         while offset < subdata.len() {
-            let (item, read_len) = decode_rlp(&subdata[offset..])?;
+            let (item, read_len) = decode_rlp_at(&subdata[offset..], depth + 1)?;
             items.push(item);
             offset += read_len;
         }
@@ -174,14 +186,14 @@ fn decode_rlp(data: &[u8]) -> Result<(RlpItem, usize), String> {
         for &b in &data[1..1 + len_of_len] {
             list_len = (list_len << 8) | (b as usize);
         }
-        if data.len() < 1 + len_of_len + list_len {
+        if list_len > data.len() - 1 - len_of_len {
             return Err("RLP long list out of bounds".to_string());
         }
         let mut items = Vec::new();
         let mut offset = 0;
         let subdata = &data[1 + len_of_len..1 + len_of_len + list_len];
         while offset < subdata.len() {
-            let (item, read_len) = decode_rlp(&subdata[offset..])?;
+            let (item, read_len) = decode_rlp_at(&subdata[offset..], depth + 1)?;
             items.push(item);
             offset += read_len;
         }
@@ -411,6 +423,12 @@ pub fn parse_and_recover_evm_tx(raw: &[u8], expected_chain_id: u64) -> Result<Re
     Err("Incompatible RLP transaction format".to_string())
 }
 
+
+/// First 64 characters of a rejected payload, for the incident record. The payload is any
+/// text a client sent, so it is cut by characters, not bytes.
+fn incident_excerpt(payload: &str) -> String {
+    format!("0x{}", payload.chars().take(64).collect::<String>())
+}
 
 /// Limits for requests that read many block files. One such request must not stall the node.
 const SCAN_BUDGET: Duration = Duration::from_secs(3);
@@ -1116,7 +1134,7 @@ impl RpcHandler {
                                 vector: format!("ECDSA validation/recovery failure or cross-chain replay: {}", e),
                                 target: "/rpc (eth_sendRawTransaction)".to_string(),
                                 expected_hash: "VALID_EIP155_OR_EIP1559_TX".to_string(),
-                                detected_hash: format!("0x{}", if clean.len() > 64 { &clean[..64] } else { clean }),
+                                detected_hash: incident_excerpt(clean),
                                 action_taken: "TX_DROPPED_QUARANTINED".to_string(),
                                 status: "BLOCKED_AND_AUDITED".to_string(),
                                 mitigation_notes: "EVM transaction proactively rejected against replay or corrupted signature.".to_string(),
@@ -1859,7 +1877,7 @@ impl RpcHandler {
                                 vector: format!("Deserialization failure in raw transaction: {}", e),
                                 target: "/rpc (vera_sendRawTransaction)".to_string(),
                                 expected_hash: "CANONICAL_SERIALIZED_TX".to_string(),
-                                detected_hash: format!("0x{}", if clean.len() > 64 { &clean[..64] } else { clean }),
+                                detected_hash: incident_excerpt(clean),
                                 action_taken: "PAYLOAD_DROPPED_QUARANTINED".to_string(),
                                 status: "BLOCKED_AND_AUDITED".to_string(),
                                 mitigation_notes: "Corrupted or malicious payload injection attempt blocked at RPC gateway.".to_string(),
@@ -1881,7 +1899,7 @@ impl RpcHandler {
                             vector: format!("Malformed hexadecimal encoding: {}", e),
                             target: "/rpc (vera_sendRawTransaction)".to_string(),
                             expected_hash: "HEX_ENCODED_BYTES".to_string(),
-                            detected_hash: format!("0x{}", if clean.len() > 64 { &clean[..64] } else { clean }),
+                            detected_hash: incident_excerpt(clean),
                             action_taken: "BAD_REQUEST_BLOCKED".to_string(),
                             status: "BLOCKED_AND_AUDITED".to_string(),
                             mitigation_notes: "Invalid hexadecimal input intercepted and discarded by RPC layer.".to_string(),

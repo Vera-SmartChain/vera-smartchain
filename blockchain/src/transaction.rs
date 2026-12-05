@@ -151,22 +151,20 @@ impl Transaction {
         }
 
         // 1. Attempts validation as canonical VERA v2 SSA Graph
-        if let Ok(json_str) = std::str::from_utf8(&self.program) {
-            if let Ok(graph) = ComputationGraph::from_json(json_str) {
-                graph.validate_invariants()?;
-                let base_gas: u64 = 21_000;
-                let instruction_gas = (graph.nodes.len() as u64).saturating_mul(100);
-                let total_static_wcet = base_gas.saturating_add(instruction_gas);
+        if let Some(graph) = parse_graph_program(&self.program) {
+            let graph = graph?;
+            let base_gas: u64 = 21_000;
+            let instruction_gas = (graph.nodes.len() as u64).saturating_mul(100);
+            let total_static_wcet = base_gas.saturating_add(instruction_gas);
 
-                if total_static_wcet > self.gas_limit {
-                    return Err(format!(
-                        "Static Rejection: GasLimit ({}) insufficient for VERA v2 Graph WCET ({})",
-                        self.gas_limit, total_static_wcet
-                    ));
-                }
-
-                return Ok(total_static_wcet);
+            if total_static_wcet > self.gas_limit {
+                return Err(format!(
+                    "Static Rejection: GasLimit ({}) insufficient for VERA v2 Graph WCET ({})",
+                    self.gas_limit, total_static_wcet
+                ));
             }
+
+            return Ok(total_static_wcet);
         }
 
         // 2. Binary calldata / program buffer
@@ -191,6 +189,14 @@ impl Transaction {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         serde_json::from_slice(bytes).map_err(|e| format!("Failed to deserialize Transaction: {}", e))
     }
+}
+
+/// Reads a transaction program as a VERA Engine v2 graph. Admission and execution both use
+/// this, so they agree on what is a graph: `None` if the program is not one, `Some(Err)` if
+/// it is one that breaks the graph rules and so must never reach the engine.
+pub fn parse_graph_program(program: &[u8]) -> Option<Result<ComputationGraph, String>> {
+    let graph = serde_json::from_slice::<ComputationGraph>(program).ok()?;
+    Some(graph.validate_invariants().map(|()| graph))
 }
 
 #[cfg(test)]

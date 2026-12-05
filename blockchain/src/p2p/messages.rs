@@ -276,6 +276,10 @@ pub fn decode_hashes(s: &str) -> Result<Vec<[u8; 32]>, String> {
     if s.len() % 64 != 0 {
         return Err("hash list length is not a multiple of 64".to_string());
     }
+    // The slices below are by byte position, which is only valid for ASCII text.
+    if !s.is_ascii() {
+        return Err("hash list is not hexadecimal".to_string());
+    }
     (0..s.len() / 64).map(|i| {
         let mut h = [0u8; 32];
         hex::decode_to_slice(&s[i * 64..(i + 1) * 64], &mut h).map_err(|e| e.to_string())?;

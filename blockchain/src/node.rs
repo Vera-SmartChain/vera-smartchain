@@ -1394,6 +1394,9 @@ impl FullNode {
                 return Err("proposal timestamp is older than the previous block".to_string());
             }
         }
+        if Block::compute_tx_root(&block.transactions) != block.header.tx_root {
+            return Err("tx_root mismatch".to_string());
+        }
         let max_round = proposal_round.min(MAX_TENDERMINT_COMMIT_ROUND);
         let proposer_ok = (0..=max_round).any(|r| {
             self.validator_set.get_proposer(h, r).map(|p| p.address == block.header.proposer).unwrap_or(false)
@@ -1451,6 +1454,12 @@ impl FullNode {
                 hex::encode(block.header.prev_hash),
                 hex::encode(self.latest_block_hash)
             ));
+        }
+
+        // The commit signatures cover the header only. Check the body against it before
+        // anything executes it, including when an execution of this header is cached.
+        if Block::compute_tx_root(&block.transactions) != block.header.tx_root {
+            return Err("tx_root mismatch".to_string());
         }
 
         // 1. Timestamp Verification against Time Warp / Excessive Temporal Drift

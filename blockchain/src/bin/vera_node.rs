@@ -809,9 +809,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     drop(n);
+                    // try_send: waiting on a peer that stopped reading, with the peer
+                    // table locked, would stop all networking.
                     let pm = event_pm.lock().await;
                     if let Some(peer) = pm.peers.get(&peer_addr) {
-                        let _ = peer.tx.send(P2PPayload::SyncResponse(SyncResponse::new(blocks))).await;
+                        let _ = peer.tx.try_send(P2PPayload::SyncResponse(SyncResponse::new(blocks)));
                     }
                 }
                 P2PEvent::SyncResponse { peer_addr, res } => {
@@ -842,7 +844,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if peer.info.height > new_h {
                                 println!("🔄 [Sync] Requesting next batch from #{} (peer {} at #{})...", new_h + 1, peer_addr, peer.info.height);
                                 let req = SyncRequest::new(new_h + 1, 50);
-                                let _ = peer.tx.send(P2PPayload::SyncRequest(req)).await;
+                                let _ = peer.tx.try_send(P2PPayload::SyncRequest(req));
                             }
                         }
                     }
@@ -856,7 +858,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("🔄 [Sync] Peer {} connected with height {} ahead. Requesting sync from #{}...", addr, height, cur_h + 1);
                         let req = SyncRequest::new(cur_h + 1, 50);
                         if let Some(peer) = pm.peers.get(&addr) {
-                            let _ = peer.tx.send(P2PPayload::SyncRequest(req)).await;
+                            let _ = peer.tx.try_send(P2PPayload::SyncRequest(req));
                         }
                     }
                     // Hand the new peer our pending txs: a tx gossiped while we had no
@@ -942,7 +944,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     loop {
-        let (mut socket, _) = listener.accept().await?;
+        // A failed accept (for example, no file descriptors left) must not end the node.
+        let mut socket = match listener.accept().await {
+            Ok((socket, _)) => socket,
+            Err(e) => {
+                eprintln!("⚠️ [RPC] could not accept a connection: {}", e);
+                tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                continue;
+            }
+        };
         let node_ref = Arc::clone(&shared_node);
         let node_pm = Arc::clone(&peer_manager);
 

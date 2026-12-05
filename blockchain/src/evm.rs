@@ -278,7 +278,8 @@ pub fn decode_revert_reason(output: &[u8]) -> Option<String> {
         let mut len_bytes = [0u8; 8];
         len_bytes.copy_from_slice(&output[60..68]);
         let str_len = u64::from_be_bytes(len_bytes) as usize;
-        if 68 + str_len <= output.len() {
+        // The length comes from the contract: do not add to it.
+        if str_len <= output.len() - 68 {
             if let Ok(s) = std::str::from_utf8(&output[68..68 + str_len]) {
                 return Some(s.to_string());
             }
